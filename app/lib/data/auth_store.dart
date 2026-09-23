@@ -453,6 +453,9 @@ class AuthStore extends ChangeNotifier {
       await localWrite('session', '');
       api.accessToken = null;
       AppStore.instance.remote?.accessToken = null;
+      current = null;
+      remoteSignInUid = null;
+      notifyListeners();
       return false;
     }
     if (response == null || !response.ok || response.json is! Map) return false;

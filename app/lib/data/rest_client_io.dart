@@ -17,8 +17,14 @@ Future<RestJsonResponse?> httpJson({
     final req = await client.openUrl(method, Uri.parse(url));
     headers.forEach(req.headers.set);
     if (body != null) req.add(utf8.encode(jsonEncode(body)));
-    final res = await req.close();
-    final text = await res.transform(utf8.decoder).join();
+    final res = await req.close().timeout(const Duration(seconds: 20));
+    // Preserve the HTTP status even if a proxy emits one malformed UTF-8
+    // byte in an error body. Previously decoder failure returned null, making
+    // an actual 401 look like an offline transport failure and bypassing the
+    // refresh-token path.
+    final bytes = await res.fold<List<int>>(<int>[], (out, chunk) => out..addAll(chunk))
+        .timeout(const Duration(seconds: 20));
+    final text = utf8.decode(bytes, allowMalformed: true);
     return RestJsonResponse(status: res.statusCode, text: text);
   } catch (_) {
     return null; // offline — callers fall back to the local store / queue
@@ -45,7 +51,8 @@ class RestJsonResponse {
   bool get ok => status >= 200 && status < 300;
   dynamic get json {
     try {
-      return text.isEmpty ? null : jsonDecode(text);
+      final clean = text.startsWith('\uFEFF') ? text.substring(1) : text;
+      return clean.trim().isEmpty ? null : jsonDecode(clean);
     } catch (_) {
       return null;
     }
