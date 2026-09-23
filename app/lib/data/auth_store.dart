@@ -364,10 +364,13 @@ class AuthStore extends ChangeNotifier {
   Future<void> _adoptSession(Map j, {String? passwordHash}) async {
     final remote = AppStore.instance.remote;
     final api = AppStore.instance.api;
-    final accessTok = '${j['access_token'] ?? ''}';
-    final refreshTok = '${j['refresh_token'] ?? ''}';
+    final accessTok = '${j['access_token'] ?? ''}'.trim();
+    final refreshTok = '${j['refresh_token'] ?? ''}'.trim();
     if (remote != null) remote.accessToken = accessTok;
-    if (api != null) api.accessToken = accessTok;
+    if (api != null) {
+      api.accessToken = accessTok;
+      api.refreshAccessToken = refreshSession;
+    }
     final u = (j['user'] as Map?) ?? const {};
     final uid = '${u['uid'] ?? u['id'] ?? ''}';
     final mail = '${u['email'] ?? ''}'.toLowerCase();
@@ -426,6 +429,40 @@ class AuthStore extends ChangeNotifier {
   /// Current Supabase JWT for data-API calls (null when signed out/offline).
   String? get accessToken => AppStore.instance.remote?.accessToken;
 
+  /// Exchanges the securely stored refresh token and atomically installs the
+  /// rotated access/refresh pair. Called by [ApiClient] after an HTTP 401, so
+  /// an expired access JWT is never reused indefinitely.
+  Future<bool> refreshSession() async {
+    final api = AppStore.instance.api;
+    if (!Env.authApiConfigured || api == null) return false;
+    final raw = await BiometricService.instance.session();
+    if (raw == null || raw.isEmpty) return false;
+    Map<String, dynamic> saved;
+    try {
+      saved = (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return false;
+    }
+    final refreshToken = '${saved['refresh_token'] ?? ''}'.trim();
+    if (refreshToken.isEmpty || refreshToken.contains(RegExp(r'[\x00-\x20\x7f]'))) {
+      return false;
+    }
+    final response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
+    if (response?.status == 401) {
+      await BiometricService.instance.clearSession();
+      await localWrite('session', '');
+      api.accessToken = null;
+      AppStore.instance.remote?.accessToken = null;
+      return false;
+    }
+    if (response == null || !response.ok || response.json is! Map) return false;
+    final body = response.json as Map;
+    final access = '${body['access_token'] ?? ''}'.trim();
+    if (access.split('.').length != 3 || access.contains(RegExp(r'[\x00-\x20\x7f]'))) return false;
+    await _adoptSession(body);
+    return true;
+  }
+
   /// Called once at boot (before the login screen would otherwise show):
   /// reads the refresh token saved by [_adoptSession] and silently exchanges
   /// it for a fresh access token, so closing/reopening the app keeps the
@@ -435,6 +472,7 @@ class AuthStore extends ChangeNotifier {
     await loadUsers();
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) return;
+    api.refreshAccessToken = refreshSession;
     // New builds use the Android Keystore / Windows credential vault. Fall
     // back once to the legacy JSON cache so upgrades preserve the session,
     // then migrate it into secure storage and scrub its tokens below.
@@ -480,8 +518,16 @@ class AuthStore extends ChangeNotifier {
         body['error'] is String &&
         (body['error'] as String) != 'Missing bearer token';
     if (isAuthReject) {
-      // refresh token genuinely expired/revoked — sign out cleanly.
+      // A rejected refresh token must be removed from secure storage too.
+      // Clearing only the legacy JSON cache caused every subsequent launch to
+      // replay the same revoked bytes and surface "expired token" forever.
+      await BiometricService.instance.clearSession();
       await localWrite('session', '');
+      api.accessToken = null;
+      AppStore.instance.remote?.accessToken = null;
+      current = null;
+      remoteSignInUid = null;
+      notifyListeners();
       return;
     }
     if (res.ok && body is Map) {
