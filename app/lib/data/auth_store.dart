@@ -429,6 +429,23 @@ class AuthStore extends ChangeNotifier {
   /// Current Supabase JWT for data-API calls (null when signed out/offline).
   String? get accessToken => AppStore.instance.remote?.accessToken;
 
+  /// Checks the JWT bytes without contacting the server when at least five
+  /// minutes remain. Used on app resume and by a periodic guard so a device
+  /// left open for days refreshes before background synchronization resumes.
+  Future<bool> ensureFreshSession() async {
+    final token = accessToken?.trim();
+    if (token != null && token.split('.').length == 3) {
+      try {
+        final payload = jsonDecode(utf8.decode(
+          base64Url.decode(base64Url.normalize(token.split('.')[1]))));
+        final expiry = payload is Map ? int.tryParse('${payload['exp'] ?? ''}') : null;
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        if (expiry != null && expiry > now + 300) return true;
+      } catch (_) { /* malformed tokens are refreshed below */ }
+    }
+    return refreshSession();
+  }
+
   /// Exchanges the securely stored refresh token and atomically installs the
   /// rotated access/refresh pair. Called by [ApiClient] after an HTTP 401, so
   /// an expired access JWT is never reused indefinitely.

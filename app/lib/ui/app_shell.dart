@@ -131,6 +131,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   Timer? _notifyTimer;
   Timer? _dataTimer;
+  Timer? _sessionTimer;
 
   List<Destination> get _visible => destinationsFor(AuthStore.instance.current?.role);
 
@@ -157,6 +158,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       // miss changes made by the CEO or another member of staff.
       unawaited(AppStore.instance.refreshRemote());
     });
+    // Access JWTs are short-lived. Check every 30 minutes while the app stays
+    // open, refreshing only when less than five minutes remain.
+    _sessionTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+      unawaited(AuthStore.instance.ensureFreshSession());
+    });
     // Jump to a screen requested by a home-widget tap / launcher shortcut.
     WidgetBridge.requestedScreen.addListener(_applyRequestedScreen);
     _applyRequestedScreen();
@@ -168,15 +174,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WidgetBridge.requestedScreen.removeListener(_applyRequestedScreen);
     _notifyTimer?.cancel();
     _dataTimer?.cancel();
+    _sessionTimer?.cancel();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(AppStore.instance.refreshRemote());
-      unawaited(AppStore.instance.refreshNotifications());
-    }
+    if (state == AppLifecycleState.resumed) unawaited(_resumeOnlineSession());
+  }
+
+  Future<void> _resumeOnlineSession() async {
+    // Refresh authentication first; otherwise the simultaneous data and
+    // notification calls can both leave the background with an expired JWT.
+    await AuthStore.instance.ensureFreshSession();
+    await Future.wait([
+      AppStore.instance.refreshRemote(),
+      AppStore.instance.refreshNotifications(),
+    ]);
   }
 
   void _applyRequestedScreen() {
