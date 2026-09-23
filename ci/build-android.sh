@@ -93,8 +93,17 @@ if [ -n "${MFSL_ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${MFSL_SIGNING_PASSWORD:-
 else
   echo "::warning::Production Android signing secrets are absent; using the debug identity."
 fi
+# Publish each APK with a strictly increasing Android versionCode. Without
+# this, Android treats a newer download as the same/previous version instead
+# of offering an in-place upgrade.
+BUILD_NUMBER="${GITHUB_RUN_NUMBER:-6}"
+BUILD_NAME="0.3.0"
 set +e
-flutter build apk --release > "${RUNNER_TEMP:-/tmp}/apk-build.log" 2>&1
+flutter build apk --release \
+  --build-name="$BUILD_NAME" \
+  --build-number="$BUILD_NUMBER" \
+  --dart-define="APP_VERSION=${BUILD_NAME}+${BUILD_NUMBER}" \
+  > "${RUNNER_TEMP:-/tmp}/apk-build.log" 2>&1
 BUILD_RC=$?
 set -e
 tail -100 "${RUNNER_TEMP:-/tmp}/apk-build.log"
