@@ -366,32 +366,37 @@ class AuthStore extends ChangeNotifier {
     final api = AppStore.instance.api;
     final accessTok = '${j['access_token'] ?? ''}'.trim();
     final refreshTok = '${j['refresh_token'] ?? ''}'.trim();
-    if (remote != null) remote.accessToken = accessTok;
-    if (api != null) {
-      api.accessToken = accessTok;
-      api.refreshAccessToken = refreshSession;
-    }
     final u = (j['user'] as Map?) ?? const {};
     final uid = '${u['uid'] ?? u['id'] ?? ''}';
     final mail = '${u['email'] ?? ''}'.toLowerCase();
     String role = '${u['role'] ?? 'sales'}';
     String name = '${u['name'] ?? mail.split('@').first}';
-    if (Env.apiConfigured && api != null && (u['role'] == null || u['name'] == null)) { // data route — skipped offline
-      final me = await api.get('/api/me');
-      if (me != null && me.ok && me.json is Map) {
-        final mu = (me.json as Map)['user'];
-        if (mu is Map) {
-          role = '${mu['role'] ?? role}';
-          name = '${mu['name'] ?? name}';
-        }
-      }
-    }
     // The CEO identity is LOCKED to this email across the whole system
     // (mirrors the offline signIn() lock). Without this, any 'sales' role
     // coming from the server — an old/stale deployed edge function, a
     // failed profile warm-up, a cached refresh session — would pin the boss
     // to the Sales UI for good. Owner directive 2026-09-02.
     if (mail == ceoEmail && role != 'ceo') role = 'ceo';
+    // A refresh token is single-use/rotating. Make the replacement durable
+    // before any request can observe and use its paired access token. If the
+    // process is interrupted, secure storage therefore never points at the
+    // already-consumed predecessor.
+    if (refreshTok.isNotEmpty) {
+      await BiometricService.instance.saveSession(jsonEncode({
+        'refresh_token': refreshTok,
+        'email': mail,
+        'name': name,
+        'role': role,
+      }));
+      await localWrite('session', jsonEncode({
+        'email': mail, 'name': name, 'role': role,
+      }));
+    }
+    if (remote != null) remote.accessToken = accessTok;
+    if (api != null) {
+      api.accessToken = accessTok;
+      api.refreshAccessToken = refreshSession;
+    }
     remoteSignInUid = uid;
     final prev = users.where((x) => _emailKey(x.email) == mail).firstOrNull;
     current = _upsertUser(StaffUser(
@@ -405,18 +410,6 @@ class AuthStore extends ChangeNotifier {
     ));
     notifyListeners();
     unawaited(_persistUsers());
-    if (refreshTok.isNotEmpty) {
-      await BiometricService.instance.saveSession(jsonEncode({
-        'refresh_token': refreshTok,
-        'email': mail,
-        'name': name,
-        'role': role,
-      }));
-      // Keep no bearer credentials in the ordinary documents-directory cache.
-      await localWrite('session', jsonEncode({
-        'email': mail, 'name': name, 'role': role,
-      }));
-    }
   }
 
   /// Supabase auth.users id of the signed-in account. Offline-first: falls
@@ -475,7 +468,15 @@ class AuthStore extends ChangeNotifier {
     if (refreshToken.isEmpty || refreshToken.contains(RegExp(r'[\x00-\x20\x7f]'))) {
       return false;
     }
-    final response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
+    RestJsonResponse? response;
+    // Brief transport/server interruptions must not leak an expired-token
+    // error into the user's action. Retry transient failures inside the one
+    // global refresh operation; never run parallel exchanges.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
+      if (response != null && response.status != 429 && response.status < 500) break;
+      if (attempt < 2) await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+    }
     if (response?.status == 401) {
       // Never destroy the local identity from a background refresh response.
       // A temporary deployment mismatch, proxy response, or token-rotation
@@ -522,43 +523,16 @@ class AuthStore extends ChangeNotifier {
         'email': saved['email'], 'name': saved['name'], 'role': saved['role'],
       }));
     }
-    final res = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshTok});
-    if (res == null) {
-      // Offline at boot — sign back into the CACHED identity so the user
-      // still lands in the app (working off the local data cache, same as
-      // the rest of the app's offline-first design) instead of being
-      // bounced to the login screen just because there's no connection
-      // yet. A real refresh is retried the next time the app can reach it.
-      _restoreCachedIdentity(saved);
-      return;
-    }
-    final body = res.json;
-    // Only a GENUINE session rejection signs the user out — a 401 whose
-    // `error` text comes from our refresh route's own "expired/revoked"
-    // mapping. Everything else is treated as a TRANSIENT failure and must
-    // NOT wipe the saved session. In particular, a stale server that lacks
-    // the public refresh route answers with `auth()`'s "Missing bearer
-    // token" (also a 401) — that is a server-version mismatch, NOT an
-    // expired session, so we keep the cached identity instead of destroying
-    // the session on disk.
-    final isAuthReject = res.status == 401 &&
-        body is Map &&
-        body['error'] is String &&
-        (body['error'] as String) != 'Missing bearer token';
-    if (isAuthReject) {
-      // Preserve the signed-in, cached identity. Background authentication
-      // must never log a user out; it will retry when the auth service is
-      // healthy rather than turning a server-side failure into lost access.
-      _restoreCachedIdentity(saved);
-      return;
-    }
-    if (res.ok && body is Map) {
-      await _adoptSession(body);
+    // Startup must use the exact same single-flight refresh path as resume,
+    // timers and HTTP 401 recovery. A direct exchange here previously left a
+    // rotation race during the first requests after launch.
+    if (await refreshSession()) {
       await AppStore.instance.reloadRemote();
       return;
     }
-    // Transient (5xx, non-Map body, unexpected status) — keep the session
-    // and fall back to the cached identity rather than signing the user out.
+    // Offline, rejected, malformed or temporarily unavailable: retain the
+    // cached identity and secure refresh credential. No background condition
+    // is permitted to turn into an automatic logout.
     _restoreCachedIdentity(saved);
   }
 
