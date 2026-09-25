@@ -98,7 +98,7 @@ class _CustomersScreenState extends State<CustomersScreen> {
           children: [
             TextField(controller: name, decoration: const InputDecoration(labelText: 'Name / Company')),
             const SizedBox(height: 12),
-            TextField(controller: phone, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Phone with country code', hintText: '+2348033498452')),
+            CountryPhoneField(controller: phone),
           ],
         ),
         actions: [

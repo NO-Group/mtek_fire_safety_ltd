@@ -446,10 +446,21 @@ class AuthStore extends ChangeNotifier {
     return refreshSession();
   }
 
+  Future<bool>? _refreshInFlight;
+
   /// Exchanges the securely stored refresh token and atomically installs the
-  /// rotated access/refresh pair. Called by [ApiClient] after an HTTP 401, so
-  /// an expired access JWT is never reused indefinitely.
-  Future<bool> refreshSession() async {
+  /// rotated access/refresh pair. All callers—including resume, timer and HTTP
+  /// 401 recovery—share this lock. Without it, two rotating-token exchanges
+  /// could use the same refresh token and invalidate the boss's session.
+  Future<bool> refreshSession() {
+    final running = _refreshInFlight;
+    if (running != null) return running;
+    final future = _performSessionRefresh();
+    _refreshInFlight = future;
+    return future.whenComplete(() => _refreshInFlight = null);
+  }
+
+  Future<bool> _performSessionRefresh() async {
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) return false;
     final raw = await BiometricService.instance.session();
@@ -466,13 +477,10 @@ class AuthStore extends ChangeNotifier {
     }
     final response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
     if (response?.status == 401) {
-      await BiometricService.instance.clearSession();
-      await localWrite('session', '');
-      api.accessToken = null;
-      AppStore.instance.remote?.accessToken = null;
-      current = null;
-      remoteSignInUid = null;
-      notifyListeners();
+      // Never destroy the local identity from a background refresh response.
+      // A temporary deployment mismatch, proxy response, or token-rotation
+      // race must not throw a signed-in user back to the login screen. Keep
+      // the secure refresh credential and retry on the next request/resume.
       return false;
     }
     if (response == null || !response.ok || response.json is! Map) return false;
@@ -538,16 +546,10 @@ class AuthStore extends ChangeNotifier {
         body['error'] is String &&
         (body['error'] as String) != 'Missing bearer token';
     if (isAuthReject) {
-      // A rejected refresh token must be removed from secure storage too.
-      // Clearing only the legacy JSON cache caused every subsequent launch to
-      // replay the same revoked bytes and surface "expired token" forever.
-      await BiometricService.instance.clearSession();
-      await localWrite('session', '');
-      api.accessToken = null;
-      AppStore.instance.remote?.accessToken = null;
-      current = null;
-      remoteSignInUid = null;
-      notifyListeners();
+      // Preserve the signed-in, cached identity. Background authentication
+      // must never log a user out; it will retry when the auth service is
+      // healthy rather than turning a server-side failure into lost access.
+      _restoreCachedIdentity(saved);
       return;
     }
     if (res.ok && body is Map) {

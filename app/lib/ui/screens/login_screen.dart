@@ -115,7 +115,7 @@ class _LoginScreenState extends State<LoginScreen> {
         _logoHeader('Sign in to your workspace'),
         TextField(controller: _email, decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline))),
         const SizedBox(height: 12),
-        TextField(controller: _password, obscureText: true, decoration: const InputDecoration(labelText: 'Password', prefixIcon: Icon(Icons.lock_outline))),
+        RevealPasswordField(controller: _password, label: 'Password', prefixIcon: Icons.lock_outline),
         const SizedBox(height: 16),
         if (_error != null)
           Padding(
@@ -174,7 +174,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 const SizedBox(height: 10),
                 TextField(controller: recovery, decoration: const InputDecoration(labelText: 'Recovery phrase (min 15 characters)')),
                 const SizedBox(height: 10),
-                TextField(controller: newPassword, obscureText: true, decoration: const InputDecoration(labelText: 'New password (min 6)')),
+                RevealPasswordField(controller: newPassword, label: 'New password (min 6)'),
                 if (dialogError != null) ...[
                   const SizedBox(height: 10),
                   Text(dialogError!, style: const TextStyle(color: Mtek.danger, fontSize: 12.5)),
@@ -230,7 +230,7 @@ class _LoginScreenState extends State<LoginScreen> {
         const SizedBox(height: 10),
         TextField(controller: _email, decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline))),
         const SizedBox(height: 10),
-        TextField(controller: _phone, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Phone number with country code', hintText: '+2348033498452', prefixIcon: Icon(Icons.phone_outlined))),
+        CountryPhoneField(controller: _phone),
         const SizedBox(height: 10),
         OutlinedButton.icon(
           onPressed: _pickPassportPhoto,
@@ -242,7 +242,7 @@ class _LoginScreenState extends State<LoginScreen> {
           label: Text(_passportPhoto == null ? 'Add passport photograph *' : 'Passport photograph selected — change'),
         ),
         const SizedBox(height: 10),
-        TextField(controller: _password, obscureText: true, decoration: const InputDecoration(labelText: 'Account password (min 6)', prefixIcon: Icon(Icons.lock_outline))),
+        RevealPasswordField(controller: _password, label: 'Account password (min 6)', prefixIcon: Icons.lock_outline),
         const SizedBox(height: 14),
         Container(
           padding: const EdgeInsets.all(12),

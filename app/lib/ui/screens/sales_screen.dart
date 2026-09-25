@@ -166,8 +166,7 @@ class _SalesScreenState extends State<SalesScreen> {
       content: Column(mainAxisSize: MainAxisSize.min, children: [
         TextField(controller: name, autofocus: true, decoration: const InputDecoration(labelText: 'Name / company *')),
         const SizedBox(height: 10),
-        TextField(controller: phone, keyboardType: TextInputType.phone,
-          decoration: const InputDecoration(labelText: 'Phone with country code *', hintText: '+2348033498452')),
+        CountryPhoneField(controller: phone, label: 'Phone number *'),
       ]),
       actions: [
         TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),

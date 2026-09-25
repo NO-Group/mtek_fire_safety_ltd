@@ -10,6 +10,40 @@ import '../data/store.dart';
 import '../core/format.dart' as fmt;
 import '../core/theme.dart';
 
+/// Password input with an explicit reveal/hide control. Keeping this shared
+/// ensures sign-in, registration and account-management passwords all behave
+/// consistently.
+class RevealPasswordField extends StatefulWidget {
+  const RevealPasswordField({super.key, required this.controller, required this.label, this.prefixIcon});
+  final TextEditingController controller;
+  final String label;
+  final IconData? prefixIcon;
+
+  @override
+  State<RevealPasswordField> createState() => _RevealPasswordFieldState();
+}
+
+class _RevealPasswordFieldState extends State<RevealPasswordField> {
+  bool _hidden = true;
+
+  @override
+  Widget build(BuildContext context) => TextField(
+    controller: widget.controller,
+    obscureText: _hidden,
+    enableSuggestions: false,
+    autocorrect: false,
+    decoration: InputDecoration(
+      labelText: widget.label,
+      prefixIcon: widget.prefixIcon == null ? null : Icon(widget.prefixIcon),
+      suffixIcon: IconButton(
+        tooltip: _hidden ? 'Show password' : 'Hide password',
+        icon: Icon(_hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+        onPressed: () => setState(() => _hidden = !_hidden),
+      ),
+    ),
+  );
+}
+
 /// Small reusable building blocks shared by all screens — the single source
 /// of the app's visual language (hero headers, gradient stat cards, status
 /// chips, empty states, section titles).

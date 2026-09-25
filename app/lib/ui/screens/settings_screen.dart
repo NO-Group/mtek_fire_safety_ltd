@@ -482,9 +482,9 @@ class _SettingsScreenState extends State<SettingsScreen> {
         content: Column(
           mainAxisSize: MainAxisSize.min,
           children: [
-            TextField(controller: current, obscureText: true, decoration: const InputDecoration(labelText: 'Current password')),
-            TextField(controller: next, obscureText: true, decoration: const InputDecoration(labelText: 'New password')),
-            TextField(controller: confirm, obscureText: true, decoration: const InputDecoration(labelText: 'Confirm new password')),
+            RevealPasswordField(controller: current, label: 'Current password'),
+            RevealPasswordField(controller: next, label: 'New password'),
+            RevealPasswordField(controller: confirm, label: 'Confirm new password'),
           ],
         ),
         actions: [
@@ -624,7 +624,7 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
             const SizedBox(height: 10),
             TextField(controller: emailC, decoration: const InputDecoration(labelText: 'Account email')),
             TextField(controller: recoveryC, decoration: const InputDecoration(labelText: 'Recovery string')),
-            TextField(controller: passC, obscureText: true, decoration: const InputDecoration(labelText: 'New password (min 6 characters)')),
+            RevealPasswordField(controller: passC, label: 'New password (min 6 characters)'),
             const SizedBox(height: 12),
             FilledButton.icon(
               icon: _busy
@@ -653,7 +653,7 @@ class _RecoveryScreenState extends State<RecoveryScreen> {
                 style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1, color: Theme.of(context).colorScheme.onSurfaceVariant)),
             const SizedBox(height: 10),
             TextField(controller: emailC, decoration: const InputDecoration(labelText: 'Account email')),
-            TextField(controller: passC, obscureText: true, decoration: const InputDecoration(labelText: 'Current password')),
+            RevealPasswordField(controller: passC, label: 'Current password'),
             TextField(controller: newRecoveryC, decoration: const InputDecoration(labelText: 'New recovery string (min 15 characters)')),
             const SizedBox(height: 12),
             FilledButton.icon(
