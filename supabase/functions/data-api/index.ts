@@ -21,7 +21,6 @@
 // ============================================================================
 
 import { MongoClient, ObjectId } from 'npm:mongodb@6.3.0';
-import { STOCK_SEED } from './stock_seed.ts';
 // DRIVER: official npm:mongodb. A 3-driver probe from a GitHub runner
 // (2026-09-03, same URI/second) showed Node mongodb + Deno npm:mongodb
 // CONNECTED while deno.land/x/mongo@v0.32.0 failed with Atlas "bad auth" —
@@ -292,19 +291,6 @@ Deno.serve(async (req: Request) => {
     // so HEAD-only fetchers can read the live bundle version. Deliberately NO
     // DB work; deep (DB-touching) check: GET /?deep=1
     if (path === '/' || path === '/health') {
-      // One deployment only: execute the owner-authorized STOCK migration on
-      // activation. The payload and this block are removed after verification.
-      const migrationProducts = await coll.products();
-      await migrationProducts.bulkWrite(STOCK_SEED.map((r) => ({
-        updateOne: { filter: { _id: r.id }, update: { $set: {
-          name: r.name, brand: '', category: r.category,
-          cost_price: r.cost_price, selling_price: r.selling_price,
-          qty_on_hand: r.qty_on_hand, reorder_level: r.reorder_level,
-          unit: r.unit, length: null, length_unit: '', width: null,
-          width_unit: '', size: null, size_unit: '', weight: null,
-          weight_unit: '', image_urls: [], is_service: false, updated_at: now(),
-        } }, upsert: true },
-      })), { ordered: false });
       if (url.searchParams.get('deep') === '1') {
         await ensureCore();
         if (url.searchParams.get('full') === '1') {
@@ -326,8 +312,7 @@ Deno.serve(async (req: Request) => {
         }
         return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS, serials: await peekSerials() });
       }
-      return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS,
-        stock_count: await migrationProducts.countDocuments({}) });
+      return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS });
     }
 
     // ---- public auth: email + password sign-in (Supabase GoTrue proxy) ----
@@ -640,31 +625,6 @@ Deno.serve(async (req: Request) => {
       );
       profileCache.delete(uid);
       return json({ ok: true });
-    }
-
-    // Temporary, high-entropy guarded route for the owner-authorized one-time
-    // STOCK directory migration. Removed immediately after successful import.
-    if (route === 'POST /api/internal/stock-migration-20260926') {
-      if (req.headers.get('x-migration-key') !== 'e-tZaj7af01X-ykKpYagUaE0mNCIPNZa3thLxTwRwPU') {
-        return err(404, 'Not found');
-      }
-      const products = await coll.products();
-      const result = await products.bulkWrite(STOCK_SEED.map((r) => ({
-        updateOne: {
-          filter: { _id: r.id },
-          update: { $set: {
-            name: r.name, brand: '', category: r.category,
-            cost_price: r.cost_price, selling_price: r.selling_price,
-            qty_on_hand: r.qty_on_hand, reorder_level: r.reorder_level,
-            unit: r.unit, length: null, length_unit: '', width: null,
-            width_unit: '', size: null, size_unit: '', weight: null,
-            weight_unit: '', image_urls: [], is_service: false, updated_at: now(),
-          } },
-          upsert: true,
-        },
-      })), { ordered: false });
-      return json({ ok: true, requested: STOCK_SEED.length,
-        matched: result.matchedCount, modified: result.modifiedCount, upserted: result.upsertedCount });
     }
 
     const user = await auth(req);
