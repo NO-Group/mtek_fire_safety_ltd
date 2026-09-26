@@ -5,11 +5,11 @@ version anymore (owner directive 2026-08-30). Both builds talk to the SAME
 server (Supabase Auth + the `data-api` Edge Function over MongoDB), so data
 entered on the phone appears on the PC instantly.
 
-**STOCK IS NEVER PRE-LOADED.** A fresh install has an empty catalogue —
-every product is entered through the app itself:
+Production stock was populated once from the owner-provided `STOCK` directory.
+Future products are entered or maintained through the app itself; application
+installation never re-seeds or overwrites the cloud catalogue:
 - **Stock → Add product** (name, category, cost, selling price, quantity,
-  reorder level, unit, service toggle), or
-- **Stock → Import TXT** (optional bulk path for an edited products_seed.txt).
+  reorder level, unit, service toggle).
 
 ## Install the app (no local build needed)
 Every push to `main` that touches the app — and every manual run of

@@ -332,39 +332,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
           ),
           const SizedBox(height: 14),
-          Card(
-            child: Padding(
-              padding: const EdgeInsets.all(16),
-              child: Column(
-                crossAxisAlignment: CrossAxisAlignment.start,
-                children: [
-                  Text('STOCK IMPORT (TXT)', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1, color: Theme.of(context).colorScheme.onSurfaceVariant)),
-                  const SizedBox(height: 4),
-                  Text('Paste the edited products_seed.txt contents (tab-separated) and import. Existing IDs are updated; new IDs are added.',
-                      style: TextStyle(fontSize: 12, color: Theme.of(context).colorScheme.onSurfaceVariant)),
-                  const SizedBox(height: 10),
-                  TextField(
-                    controller: _tsv,
-                    maxLines: 5,
-                    decoration: const InputDecoration(
-                      hintText: 'ID\tNAME\tCATEGORY\tCOST PRICE (NGN)\t…',
-                    ),
-                  ),
-                  const SizedBox(height: 10),
-                  FilledButton.icon(
-                    icon: const Icon(Icons.upload_file, size: 18),
-                    label: const Text('Import pasted TXT'),
-                    onPressed: _importTsv,
-                  ),
-                  if (_importMsg.isNotEmpty) ...[
-                    const SizedBox(height: 8),
-                    Text(_importMsg, style: const TextStyle(fontSize: 12.5, fontWeight: FontWeight.w600, color: Mtek.success)),
-                  ],
-                ],
-              ),
-            ),
-          ),
-          const SizedBox(height: 14),
           const Card(
             child: ListTile(
               leading: Icon(Icons.verified_user_outlined),
@@ -557,17 +524,6 @@ class _SettingsScreenState extends State<SettingsScreen> {
       ]),
     );
   }
-
-  Future<void> _importTsv() async {
-    if (_tsv.text.trim().isEmpty) {
-      _setMsg('Paste the TXT contents first (or load the bundled seed).');
-      return;
-    }
-    final added = await AppStore.instance.importSeedCsv(_tsv.text);
-    _setMsg('Import complete — $added new products, ${AppStore.instance.products.length} total in stock.');
-  }
-
-  void _setMsg(String m) => setState(() => _importMsg = m);
 }
 
 /// ACCOUNT → RECOVERY — two self-service flows (owner directive 2026-09-01):
