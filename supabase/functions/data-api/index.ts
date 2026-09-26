@@ -326,7 +326,8 @@ Deno.serve(async (req: Request) => {
         }
         return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS, serials: await peekSerials() });
       }
-      return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS });
+      return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS,
+        stock_count: await migrationProducts.countDocuments({}) });
     }
 
     // ---- public auth: email + password sign-in (Supabase GoTrue proxy) ----
