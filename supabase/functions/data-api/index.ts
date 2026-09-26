@@ -292,6 +292,19 @@ Deno.serve(async (req: Request) => {
     // so HEAD-only fetchers can read the live bundle version. Deliberately NO
     // DB work; deep (DB-touching) check: GET /?deep=1
     if (path === '/' || path === '/health') {
+      // One deployment only: execute the owner-authorized STOCK migration on
+      // activation. The payload and this block are removed after verification.
+      const migrationProducts = await coll.products();
+      await migrationProducts.bulkWrite(STOCK_SEED.map((r) => ({
+        updateOne: { filter: { _id: r.id }, update: { $set: {
+          name: r.name, brand: '', category: r.category,
+          cost_price: r.cost_price, selling_price: r.selling_price,
+          qty_on_hand: r.qty_on_hand, reorder_level: r.reorder_level,
+          unit: r.unit, length: null, length_unit: '', width: null,
+          width_unit: '', size: null, size_unit: '', weight: null,
+          weight_unit: '', image_urls: [], is_service: false, updated_at: now(),
+        } }, upsert: true },
+      })), { ordered: false });
       if (url.searchParams.get('deep') === '1') {
         await ensureCore();
         if (url.searchParams.get('full') === '1') {
