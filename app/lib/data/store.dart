@@ -798,18 +798,7 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> updateProductDetails(Product original, {required String name, required String brand,
-      required int costPrice, required int sellingPrice}) async {
-    final updated = Product(
-      id: original.id, name: name.trim(), brand: brand.trim(), category: original.category,
-      costPrice: costPrice, sellingPrice: sellingPrice,
-      qtyOnHand: original.qtyOnHand, reorderLevel: original.reorderLevel,
-      unit: original.unit, length: original.length, lengthUnit: original.lengthUnit,
-      width: original.width, widthUnit: original.widthUnit,
-      size: original.size, sizeUnit: original.sizeUnit,
-      weight: original.weight, weightUnit: original.weightUnit,
-      imageUrls: original.imageUrls, isService: original.isService,
-    );
+  Future<void> updateProductDetails(Product original, Product updated) async {
     if (_api == null || AuthStore.instance.accessToken == null) {
       throw Exception('Cloud connection is required. Product was not changed.');
     }

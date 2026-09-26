@@ -437,34 +437,83 @@ class _StockScreenState extends State<StockScreen> {
     final brand = TextEditingController(text: p.brand);
     final cost = TextEditingController(text: '${p.costPrice}');
     final price = TextEditingController(text: '${p.sellingPrice}');
-    final ok = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
-      title: const Text('Edit product'),
-      content: Column(mainAxisSize: MainAxisSize.min, children: [
-        TextField(controller: name, autofocus: true, decoration: const InputDecoration(labelText: 'Product name *')),
-        const SizedBox(height: 10),
-        TextField(controller: brand, decoration: const InputDecoration(labelText: 'Brand (optional)')),
-        const SizedBox(height: 10),
-        TextField(controller: cost, keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'Cost price (₦)')),
-        const SizedBox(height: 10),
-        TextField(controller: price, keyboardType: TextInputType.number,
-          decoration: const InputDecoration(labelText: 'Selling price (₦) *')),
-      ]),
-      actions: [
-        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
-        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Save changes')),
-      ],
-    ));
-    if (ok != true || !context.mounted) return;
-    if (name.text.trim().isEmpty || int.tryParse(price.text.replaceAll(',', '')) == null) {
-      ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Enter a product name and valid selling price.')));
-      return;
-    }
+    final reorder = TextEditingController(text: '${p.reorderLevel}');
+    final unit = TextEditingController(text: p.unit);
+    final length = TextEditingController(text: p.length?.toString() ?? '');
+    final lengthUnit = TextEditingController(text: p.lengthUnit);
+    final width = TextEditingController(text: p.width?.toString() ?? '');
+    final widthUnit = TextEditingController(text: p.widthUnit);
+    final size = TextEditingController(text: p.size?.toString() ?? '');
+    final sizeUnit = TextEditingController(text: p.sizeUnit);
+    final weight = TextEditingController(text: p.weight?.toString() ?? '');
+    String weightUnit = p.weightUnit;
+    ProductCategory category = p.category;
+    bool isService = p.isService;
+    final updated = await showDialog<Product>(context: context, builder: (dialogContext) => StatefulBuilder(
+      builder: (context, setDialogState) => AlertDialog(
+        title: const Text('Edit all product details'),
+        content: SizedBox(width: 460, child: SingleChildScrollView(child: Column(mainAxisSize: MainAxisSize.min, children: [
+          TextField(controller: name, autofocus: true, decoration: const InputDecoration(labelText: 'Product name *')),
+          const SizedBox(height: 10),
+          TextField(controller: brand, decoration: const InputDecoration(labelText: 'Brand')),
+          const SizedBox(height: 10),
+          DropdownButtonFormField<ProductCategory>(initialValue: category,
+            decoration: const InputDecoration(labelText: 'Category'),
+            items: ProductCategory.values.map((v) => DropdownMenuItem(value: v, child: Text(v.name))).toList(),
+            onChanged: (v) { if (v != null) setDialogState(() => category = v); }),
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(child: TextField(controller: cost, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Cost price (₦)'))),
+            const SizedBox(width: 10),
+            Expanded(child: TextField(controller: price, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Selling price (₦) *'))),
+          ]),
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(child: TextField(controller: reorder, keyboardType: TextInputType.number, decoration: const InputDecoration(labelText: 'Reorder level'))),
+            const SizedBox(width: 10),
+            Expanded(child: TextField(controller: unit, decoration: const InputDecoration(labelText: 'Stock unit'))),
+          ]),
+          const SizedBox(height: 10),
+          Row(children: [Expanded(child: TextField(controller: length, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Length'))), const SizedBox(width: 10), Expanded(child: TextField(controller: lengthUnit, decoration: const InputDecoration(labelText: 'Length unit')))]),
+          const SizedBox(height: 10),
+          Row(children: [Expanded(child: TextField(controller: width, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Width'))), const SizedBox(width: 10), Expanded(child: TextField(controller: widthUnit, decoration: const InputDecoration(labelText: 'Width unit')))]),
+          const SizedBox(height: 10),
+          Row(children: [Expanded(child: TextField(controller: size, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Size'))), const SizedBox(width: 10), Expanded(child: TextField(controller: sizeUnit, decoration: const InputDecoration(labelText: 'Size unit')))]),
+          const SizedBox(height: 10),
+          Row(children: [
+            Expanded(child: TextField(controller: weight, keyboardType: const TextInputType.numberWithOptions(decimal: true), decoration: const InputDecoration(labelText: 'Weight'))),
+            const SizedBox(width: 10),
+            Expanded(child: DropdownButtonFormField<String>(initialValue: weightUnit.isEmpty ? '' : weightUnit,
+              decoration: const InputDecoration(labelText: 'Weight unit'),
+              items: const ['', 'mg', 'g', 'kg', 'tonne', 'oz', 'lb'].map((v) => DropdownMenuItem(value: v, child: Text(v.isEmpty ? 'None' : v))).toList(),
+              onChanged: (v) => setDialogState(() => weightUnit = v ?? ''))),
+          ]),
+          SwitchListTile(contentPadding: EdgeInsets.zero, title: const Text('Service item (not physical stock)'), value: isService, onChanged: (v) => setDialogState(() => isService = v)),
+          const Text('Quantity is controlled through approved stock receipts, sales, and stock adjustments.', style: TextStyle(fontSize: 12)),
+        ]))),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Cancel')),
+          FilledButton(onPressed: () {
+            final selling = int.tryParse(price.text.replaceAll(',', ''));
+            if (name.text.trim().isEmpty || selling == null) return;
+            Navigator.pop(dialogContext, Product(
+              id: p.id, name: name.text.trim(), brand: brand.text.trim(), category: category,
+              costPrice: int.tryParse(cost.text.replaceAll(',', '')) ?? 0, sellingPrice: selling,
+              qtyOnHand: p.qtyOnHand, reorderLevel: int.tryParse(reorder.text.replaceAll(',', '')) ?? 0,
+              unit: unit.text.trim().isEmpty ? 'pcs' : unit.text.trim(),
+              length: double.tryParse(length.text), lengthUnit: lengthUnit.text.trim(),
+              width: double.tryParse(width.text), widthUnit: widthUnit.text.trim(),
+              size: double.tryParse(size.text), sizeUnit: sizeUnit.text.trim(),
+              weight: double.tryParse(weight.text), weightUnit: weightUnit,
+              imageUrls: p.imageUrls, isService: isService,
+            ));
+          }, child: const Text('Save changes')),
+        ],
+      )));
+    if (updated == null || !context.mounted) return;
     try {
-      await AppStore.instance.updateProductDetails(p,
-        name: name.text, brand: brand.text, costPrice: int.tryParse(cost.text.replaceAll(',', '')) ?? 0,
-        sellingPrice: int.parse(price.text.replaceAll(',', '')));
-      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('Product updated in the cloud.')));
+      await AppStore.instance.updateProductDetails(p, updated);
+      if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(content: Text('All product details updated in the cloud.')));
     } catch (error) {
       if (context.mounted) ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         backgroundColor: Mtek.danger, content: Text(error.toString().replaceFirst('Exception: ', ''))));
