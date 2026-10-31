@@ -486,17 +486,6 @@ Future<List<String>?> pickMilsPhotos() async {
   return out.isEmpty ? null : out;
 }
 
-/// Picks the owner's updated products_seed.txt (stock import, CEO only).
-/// Returns the file content as text, or null when cancelled.
-Future<String?> pickProductsTxt() async {
-  final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom, allowedExtensions: ['txt', 'tsv', 'csv'], withData: true);
-  final f = res?.files.single;
-  if (f == null) return null;
-  if (f.bytes != null && f.bytes!.isNotEmpty) return String.fromCharCodes(f.bytes!);
-  return null;
-}
-
 Widget _storedImage(String source, {BoxFit fit = BoxFit.contain}) {
   if (source.startsWith('data:image/')) {
     try {

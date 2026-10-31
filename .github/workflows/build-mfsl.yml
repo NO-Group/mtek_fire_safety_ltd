@@ -46,6 +46,7 @@ jobs:
           MFSL_ANDROID_KEYSTORE_BASE64: ${{ secrets.MFSL_ANDROID_KEYSTORE_BASE64 }}
           MFSL_SIGNING_PASSWORD: ${{ secrets.MFSL_SIGNING_PASSWORD }}
       - name: Attach APK to this run (Artifacts box)
+        continue-on-error: true # rolling Release asset above remains authoritative if quota is full
         uses: actions/upload-artifact@v4
         with:
           name: MFSL-Office-Android-APK
@@ -64,6 +65,7 @@ jobs:
           MFSL_WINDOWS_PFX_BASE64: ${{ secrets.MFSL_WINDOWS_PFX_BASE64 }}
           MFSL_SIGNING_PASSWORD: ${{ secrets.MFSL_SIGNING_PASSWORD }}
       - name: Attach Windows installer + portable zip to this run (Artifacts box)
+        continue-on-error: true # rolling Release assets above remain authoritative if quota is full
         uses: actions/upload-artifact@v4
         with:
           name: MFSL-Office-Windows

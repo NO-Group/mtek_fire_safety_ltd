@@ -14,11 +14,9 @@ import 'local_store.dart';
 import 'models.dart';
 import 'rest_client.dart';
 import '../documents/serial_service.dart';
-import 'seed_import.dart';
 
 // re-export for callers that imported it from here
 export 'models.dart';
-export 'seed_import.dart';
 
 /// AppStore — the Phase B data layer. Same observable API the screens were
 /// built against, now:
@@ -101,12 +99,6 @@ class AppStore extends ChangeNotifier {
       }
     }
     if (!loadedAny) loadedAny = await _loadLocal();
-    if (!loadedAny) {
-      // STOCK IS NEVER SEEDED (owner directive 2026-08-30): the catalogue
-      // starts EMPTY on a fresh install and is filled entirely through the
-      // app's own fields (Add product / Import TXT) into MongoDB via the
-      // data API. Nothing is bundled, nothing is hard-coded.
-    }
     _loaded = true;
     notifyListeners();
     unawaited(flushSyncQueue());
@@ -741,37 +733,8 @@ class AppStore extends ChangeNotifier {
   /// from the device camera/gallery (no placeholders).
   final Map<String, List<String>> milsPhotos = {};
 
-  /// CEO/Admin stock import: upsert rows parsed from a products_seed.txt-style
-  /// TSV (the owner edits the file, picks it here — no terminal needed).
-  Future<int> importProductsTsv(String tsv) async {
-    final imported = parseSeedTsv(tsv);
-    if (imported.isEmpty) throw Exception('No valid rows found in that file');
-    // server first (both builds share the same MongoDB)…
-    final serverApplied = await _apiPost('/api/products/upsert', {
-      'products': imported.map(productToJson).toList(),
-    });
-    // …then local cache (+ offline queue when the server was unreachable)
-    for (final p in imported) {
-      final idx = products.indexWhere((x) => x.id == p.id);
-      if (idx == -1) {
-        products.add(p);
-      } else {
-        products[idx] = p;
-      }
-    }
-    await _persistAll();
-    if (serverApplied) {
-      await _markKnown('products', imported.map(productToJson));
-    } else {
-      enqueueSync('products', imported.map(productToJson).toList());
-      unawaited(flushSyncQueue());
-    }
-    notifyListeners();
-    return imported.length;
-  }
-
-  /// CEO/Admin: create a product from the app's own fields (stock is NEVER
-  /// pre-seeded — everything is entered here) and push it to the same server
+  /// CEO/Admin: create a product from the app's own fields and push it to
+  /// the same server used by every build.
   /// both builds use. Local cache mirrors it; offline it queues for sync.
   Future<void> addProduct(Product p) async {
     final normalized = p.name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
@@ -1014,29 +977,6 @@ class AppStore extends ChangeNotifier {
       }
     }
     return true;
-  }
-
-  /// First run: import the owner-editable seed file bundled as an asset
-  /// (seed/products_seed.txt workflow — SPEC §8).
-
-  /// Owner sends an edited TXT back → Admin imports it here (Stock screen).
-  Future<int> importSeedCsv(String tsv) async {
-    final imported = parseSeedTsv(tsv);
-    var added = 0;
-    for (final p in imported) {
-      final idx = products.indexWhere((x) => x.id == p.id);
-      if (idx == -1) {
-        products.add(p);
-        added++;
-      } else {
-        products[idx] = p;
-      }
-    }
-    await writeStore('products', products.map(productToJson).toList());
-    enqueueSync('products', products.map(productToJson).toList());
-    unawaited(flushSyncQueue());
-    notifyListeners();
-    return added;
   }
 
   // ---------------------------------------------------------------- sync

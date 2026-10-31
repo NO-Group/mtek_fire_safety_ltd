@@ -11,7 +11,7 @@ import '../../data/store.dart';
 import '../widgets.dart';
 
 /// STOCK — quantities, prices, low-stock alerts, adjustments (audit trail).
-/// Stock is NEVER pre-seeded: every product is entered through the app's own
+/// Cloud-backed stock catalogue: products are maintained through authorized
 /// fields (Add product) and saved to the one shared server.
 class StockScreen extends StatefulWidget {
   const StockScreen({super.key});
