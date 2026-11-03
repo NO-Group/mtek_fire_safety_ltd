@@ -1,5 +1,8 @@
-// Web HTTP implementation (fetch).
+// Web HTTP implementation. Uses raw XMLHttpRequest events instead of the
+// convenience request() Future because that helper throws for HTTP 401/403
+// and discards the status/body needed by the token-refresh layer.
 // ignore_for_file: avoid_web_libraries_in_flutter
+import 'dart:async';
 import 'dart:convert';
 import 'dart:html' as html;
 
@@ -9,18 +12,37 @@ Future<RestJsonResponse?> httpJson({
   required Map<String, String> headers,
   Object? body,
 }) async {
+  final request = html.HttpRequest();
+  final completer = Completer<RestJsonResponse?>();
+  Timer? timer;
   try {
-    final res = await html.HttpRequest.request(url,
-        method: method,
-        requestHeaders: headers,
-        sendData: body == null ? null : jsonEncode(body));
-    return RestJsonResponse(status: res.status, text: res.responseText ?? '');
+    request.open(method, url, async: true);
+    headers.forEach(request.setRequestHeader);
+    request.onLoadEnd.first.then((_) {
+      timer?.cancel();
+      if (!completer.isCompleted) {
+        completer.complete(RestJsonResponse(
+          status: request.status,
+          text: request.responseText ?? '',
+        ));
+      }
+    });
+    request.onError.first.then((_) {
+      timer?.cancel();
+      if (!completer.isCompleted) completer.complete(null);
+    });
+    timer = Timer(const Duration(seconds: 20), () {
+      request.abort();
+      if (!completer.isCompleted) completer.complete(null);
+    });
+    request.send(body == null ? null : jsonEncode(body));
+    return await completer.future;
   } catch (_) {
-    return null; // offline — callers fall back to the local store / queue
+    timer?.cancel();
+    return null;
   }
 }
 
-/// Legacy boolean helper kept for the sync queue flush path.
 Future<bool> httpRequest({
   required String method,
   required String url,
@@ -38,7 +60,8 @@ class RestJsonResponse {
   bool get ok => status >= 200 && status < 300;
   dynamic get json {
     try {
-      return text.isEmpty ? null : jsonDecode(text);
+      final clean = text.startsWith('\uFEFF') ? text.substring(1) : text;
+      return clean.trim().isEmpty ? null : jsonDecode(clean);
     } catch (_) {
       return null;
     }

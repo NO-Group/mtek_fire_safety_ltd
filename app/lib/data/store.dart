@@ -5,6 +5,7 @@ import 'dart:convert';
 import 'package:flutter/foundation.dart';
 
 import '../core/format.dart' as fmt;
+import '../core/notification_service.dart';
 import '../core/widget_bridge.dart';
 import 'api_client.dart';
 import 'auth_store.dart';
@@ -13,11 +14,9 @@ import 'local_store.dart';
 import 'models.dart';
 import 'rest_client.dart';
 import '../documents/serial_service.dart';
-import 'seed_import.dart';
 
 // re-export for callers that imported it from here
 export 'models.dart';
-export 'seed_import.dart';
 
 /// AppStore — the Phase B data layer. Same observable API the screens were
 /// built against, now:
@@ -51,6 +50,7 @@ class AppStore extends ChangeNotifier {
   /// change, plus CEO/Admin announcements) — newest first. Populated by
   /// [refreshNotifications], polled periodically by the app shell.
   List<AppNotification> notifications = [];
+  bool _remoteNotificationsPrimed = false;
   int get unreadNotificationCount {
     final uid = AuthStore.instance.remoteSignInUid;
     if (uid == null || uid.isEmpty) return notifications.length;
@@ -99,12 +99,6 @@ class AppStore extends ChangeNotifier {
       }
     }
     if (!loadedAny) loadedAny = await _loadLocal();
-    if (!loadedAny) {
-      // STOCK IS NEVER SEEDED (owner directive 2026-08-30): the catalogue
-      // starts EMPTY on a fresh install and is filled entirely through the
-      // app's own fields (Add product / Import TXT) into MongoDB via the
-      // data API. Nothing is bundled, nothing is hard-coded.
-    }
     _loaded = true;
     notifyListeners();
     unawaited(flushSyncQueue());
@@ -129,7 +123,16 @@ class AppStore extends ChangeNotifier {
     if (api == null) return false;
     try {
       final res = await api.get('/api/bootstrap');
-      if (res == null || !res.ok || res.json is! Map) return false; // offline / not signed in
+      if (res == null) {
+        lastSyncError = 'Cloud server did not respond';
+        return false;
+      }
+      if (!res.ok || res.json is! Map) {
+        lastSyncError = res.json is Map
+            ? '${(res.json as Map)['error'] ?? 'Cloud rejected the data request'}'
+            : 'Invalid cloud response (${res.status})';
+        return false;
+      }
       final data = (res.json as Map).cast<String, dynamic>();
       final u = data['user'];
       if (u is Map) {
@@ -188,10 +191,11 @@ class AppStore extends ChangeNotifier {
           receipts.add(Receipt(
             number: '${m['no'] ?? ''}',
             date: DateTime.tryParse('${m['created_at']}') ?? DateTime.now(),
-            customer: Customer(
-                id: '${m['customer_id'] ?? 'r'}',
-                name: '${m['customer_name'] ?? '—'}',
-                isCorporate: false, phone: '', email: '', address: ''),
+            customer: _lookupCustomer(
+              customers,
+              m['customer_id'] as String?,
+              '${m['customer_name'] ?? '—'}',
+            ),
             amount: _asInt(m['amount']),
             method: PaymentMethod.values.firstWhere((t) => t.name == m['method'],
                 orElse: () => PaymentMethod.cash),
@@ -225,11 +229,12 @@ class AppStore extends ChangeNotifier {
           if (log != null) milsLogs.add(log);
         }
       }
-      // A successful bootstrap IS the live dataset, even when the catalogue
-      // is still empty on the server (fresh cluster) — the device's own
-      // records were uploaded just before this call.
+      // A successful bootstrap IS the live dataset, even when empty.
+      lastSyncError = null;
       return true;
-    } catch (_) {
+    } catch (error) {
+      lastSyncError = 'Cloud data could not be read: $error';
+      debugPrint('cloud bootstrap failed: $error');
       return false;
     }
   }
@@ -239,11 +244,13 @@ class AppStore extends ChangeNotifier {
   Future<void> reloadRemote() async {
     if (!Env.apiConfigured || _api == null) return;
     _api!.accessToken = AuthStore.instance.accessToken;
-    // never discard local records the server has not received yet
-    if (!await _uploadOfflineData()) return;
+    // On account change, never upload the previous user's device cache under
+    // the newly authenticated identity. Start with the shared cloud dataset;
+    // ordinary in-session refreshes handle that user's own pending queue.
     _clearAll();
     final okRemote = await _loadRemote();
     if (okRemote) {
+      lastServerSync = DateTime.now();
       await _persistAll();
       await _markAllKnown();
     } else {
@@ -260,7 +267,9 @@ class AppStore extends ChangeNotifier {
   /// on every other device within seconds. Pending offline records are
   /// uploaded first; if the server is unreachable the current data is kept.
   bool _refreshing = false;
+  bool _manualSyncing = false;
   DateTime? lastServerSync;
+  String? lastSyncError;
   String _changeStamp = '';
 
   /// Cheap poll: asks the server for its latest change stamp and only pulls
@@ -353,13 +362,40 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  Future<bool> refreshRemote() async {
+  /// User-requested sync waits for any background cycle instead of falsely
+  /// reporting failure merely because the eight-second timer is active.
+  Future<bool> syncNow() async {
+    if (_manualSyncing) return false;
+    _manualSyncing = true;
+    try {
+      for (var i = 0; i < 100 && (_refreshing || _uploading); i++) {
+        await Future<void>.delayed(const Duration(milliseconds: 100));
+      }
+      if (_refreshing || _uploading) return false;
+      var ok = await refreshRemote(manual: true);
+      if (!ok && (lastSyncError?.contains('520') ?? false)) {
+        // HTTP 520 can be produced before the function executes when an old
+        // session JWT still contains legacy oversized Auth metadata. Refresh
+        // through the public body-based endpoint, adopt its repaired token,
+        // then retry the authoritative read once.
+        await AuthStore.instance.restoreSession();
+        ok = await refreshRemote(manual: true);
+      }
+      return ok;
+    } finally {
+      _manualSyncing = false;
+    }
+  }
+
+  Future<bool> refreshRemote({bool manual = false}) async {
     if (!Env.apiConfigured || _api == null || AuthStore.instance.accessToken == null) return false;
-    if (_refreshing || _uploading) return false;
+    if ((_manualSyncing && !manual) || _refreshing || _uploading) return false;
     _refreshing = true;
     try {
       _api!.accessToken = AuthStore.instance.accessToken;
-      if (!await _uploadOfflineData()) return false;
+      // Reads and writes are independent: a rejected legacy queue row must
+      // not prevent fresh CEO/Admin/Sales changes from being downloaded.
+      await _uploadOfflineData();
       exhaustedHistory.clear();
       // load into the live lists but keep a snapshot to roll back on failure
       final snap = (
@@ -438,12 +474,29 @@ class AppStore extends ChangeNotifier {
       if (res == null || !res.ok || res.json is! Map) return;
       final list = (res.json as Map)['notifications'];
       if (list is! List) return;
+      final previousIds = notifications.map((item) => item.id).toSet();
+      final incoming = [
+        for (final e in list)
+          if (e is Map) AppNotification.fromJson(e.cast<String, dynamic>()),
+      ];
       notifications
         ..clear()
-        ..addAll([
-          for (final e in list)
-            if (e is Map) AppNotification.fromJson(e.cast<String, dynamic>()),
-        ]);
+        ..addAll(incoming);
+      if (_remoteNotificationsPrimed) {
+        for (final item in incoming.reversed) {
+          if (previousIds.contains(item.id)) continue;
+          unawaited(NotificationService.instance.show(
+            key: 'remote:${item.id}',
+            title: item.title,
+            body: item.message,
+            payload: item.ref,
+            kind: item.kind,
+            critical: item.kind == 'stock' || item.kind == 'approval' ||
+                item.kind == 'stockApproval' || item.kind == 'voucherApproval' || item.kind == 'staff',
+          ));
+        }
+      }
+      _remoteNotificationsPrimed = true;
       notifyListeners();
     } catch (_) {
       // offline — keep whatever was last loaded
@@ -572,8 +625,17 @@ class AppStore extends ChangeNotifier {
       createdAt: DateTime.now(),
       readBy: const [],
     ));
+    final created = notifications.first;
     notifyListeners();
     await _saveLocalNotifications();
+    unawaited(NotificationService.instance.show(
+      key: 'local:${created.id}',
+      title: created.title,
+      body: created.message,
+      payload: created.ref,
+      kind: kind,
+      critical: kind == 'stock' || kind == 'approval' || kind == 'staff',
+    ));
   }
 
   // ------------------------------------------------------------------ staff
@@ -599,12 +661,20 @@ class AppStore extends ChangeNotifier {
       if (res == null || !res.ok || res.json is! Map) return;
       final list = (res.json as Map)['staff'];
       if (list is! List) return;
+      // A historical bootstrap bug could leave duplicate profile documents.
+      // Canonicalise by uid first and normalised email second so the locked
+      // CEO (and every other staff identity) can render only once.
+      final unique = <String, StaffMember>{};
+      for (final e in list) {
+        if (e is! Map) continue;
+        final member = StaffMember.fromJson(e.cast<String, dynamic>());
+        final emailKey = member.email.trim().toLowerCase();
+        final key = emailKey.isNotEmpty ? 'email:$emailKey' : 'uid:${member.uid}';
+        unique[key] = member;
+      }
       staff
         ..clear()
-        ..addAll([
-          for (final e in list)
-            if (e is Map) StaffMember.fromJson(e.cast<String, dynamic>()),
-        ]);
+        ..addAll(unique.values);
       notifyListeners();
     } catch (_) {
       // offline — keep whatever was last loaded
@@ -637,6 +707,25 @@ class AppStore extends ChangeNotifier {
     }
   }
 
+  Future<String?> deleteStaff(String uid) async {
+    if (!AuthStore.instance.isCeo) return 'Only the CEO can delete staff accounts';
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      return 'Cloud connection is required. Staff was not deleted.';
+    }
+    try {
+      final res = await _api!.post('/api/staff/delete', {'uid': uid});
+      if (res == null || !res.ok) {
+        return (res?.json is Map ? '${(res!.json as Map)['error'] ?? ''}' : '').trim().isNotEmpty
+            ? '${(res!.json as Map)['error']}' : 'Staff deletion failed';
+      }
+      staff.removeWhere((member) => member.uid == uid);
+      notifyListeners();
+      return null;
+    } catch (error) {
+      return error.toString().replaceFirst('Exception: ', '');
+    }
+  }
+
   /// Role reported by the API for the signed-in user (ceo/admin/sales).
   String remoteRole = '';
 
@@ -644,39 +733,15 @@ class AppStore extends ChangeNotifier {
   /// from the device camera/gallery (no placeholders).
   final Map<String, List<String>> milsPhotos = {};
 
-  /// CEO/Admin stock import: upsert rows parsed from a products_seed.txt-style
-  /// TSV (the owner edits the file, picks it here — no terminal needed).
-  Future<int> importProductsTsv(String tsv) async {
-    final imported = parseSeedTsv(tsv);
-    if (imported.isEmpty) throw Exception('No valid rows found in that file');
-    // server first (both builds share the same MongoDB)…
-    final serverApplied = await _apiPost('/api/products/upsert', {
-      'products': imported.map(productToJson).toList(),
-    });
-    // …then local cache (+ offline queue when the server was unreachable)
-    for (final p in imported) {
-      final idx = products.indexWhere((x) => x.id == p.id);
-      if (idx == -1) {
-        products.add(p);
-      } else {
-        products[idx] = p;
-      }
-    }
-    await _persistAll();
-    if (serverApplied) {
-      await _markKnown('products', imported.map(productToJson));
-    } else {
-      enqueueSync('products', imported.map(productToJson).toList());
-      unawaited(flushSyncQueue());
-    }
-    notifyListeners();
-    return imported.length;
-  }
-
-  /// CEO/Admin: create a product from the app's own fields (stock is NEVER
-  /// pre-seeded — everything is entered here) and push it to the same server
+  /// CEO/Admin: create a product from the app's own fields and push it to
+  /// the same server used by every build.
   /// both builds use. Local cache mirrors it; offline it queues for sync.
   Future<void> addProduct(Product p) async {
+    final normalized = p.name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ');
+    if (products.any((x) => x.id != p.id &&
+        x.name.trim().toLowerCase().replaceAll(RegExp(r'\s+'), ' ') == normalized)) {
+      throw Exception('This stock item already exists. Select or edit the existing item instead.');
+    }
     final serverApplied = await _apiPost('/api/products/upsert', {
       'products': [productToJson(p)],
     });
@@ -696,6 +761,87 @@ class AppStore extends ChangeNotifier {
     notifyListeners();
   }
 
+  Future<void> updateProductDetails(Product original, Product updated) async {
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection is required. Product was not changed.');
+    }
+    final res = await _api!.post('/api/products/upsert', {
+      'products': [productToJson(updated)],
+    });
+    if (res == null || !res.ok) throw Exception(
+      (res?.json is Map ? (res!.json as Map)['error'] : null) ?? 'Product update failed');
+    final index = products.indexWhere((p) => p.id == original.id);
+    if (index >= 0) products[index] = updated;
+    await writeStore('products', products.map(productToJson).toList());
+    await _markKnown('products', [productToJson(updated)]);
+    notifyListeners();
+  }
+
+  Future<void> updateProductImages(Product original, List<String> imageUrls) async {
+    final updated = Product(
+      id: original.id, name: original.name, brand: original.brand, category: original.category,
+      costPrice: original.costPrice, sellingPrice: original.sellingPrice,
+      qtyOnHand: original.qtyOnHand, reorderLevel: original.reorderLevel,
+      unit: original.unit, length: original.length, lengthUnit: original.lengthUnit,
+      width: original.width, widthUnit: original.widthUnit,
+      size: original.size, sizeUnit: original.sizeUnit,
+      weight: original.weight, weightUnit: original.weightUnit,
+      imageUrls: List.unmodifiable(imageUrls), isService: original.isService,
+    );
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection is required. Product images were not changed.');
+    }
+    final res = await _api!.post('/api/products/upsert', {
+      'products': [productToJson(updated)],
+    });
+    if (res == null || !res.ok) throw Exception(
+      (res?.json is Map ? (res!.json as Map)['error'] : null) ?? 'Image update failed');
+    final index = products.indexWhere((p) => p.id == original.id);
+    if (index >= 0) products[index] = updated;
+    await writeStore('products', products.map(productToJson).toList());
+    await _markKnown('products', [productToJson(updated)]);
+    notifyListeners();
+  }
+
+  Future<void> deleteProduct(Product product) async {
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection is required. Product was not deleted.');
+    }
+    final res = await _api!.post('/api/products/delete', {'id': product.id});
+    if (res == null || !res.ok) throw Exception(
+      (res?.json is Map ? (res!.json as Map)['error'] : null) ?? 'Product deletion failed');
+    products.removeWhere((p) => p.id == product.id);
+    await writeStore('products', products.map(productToJson).toList());
+    notifyListeners();
+  }
+
+  Future<void> deleteCustomer(Customer customer) async {
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection is required. Customer was not deleted.');
+    }
+    final res = await _api!.post('/api/customers/delete', {'id': customer.id});
+    if (res == null || !res.ok) throw Exception(
+      (res?.json is Map ? (res!.json as Map)['error'] : null) ?? 'Customer deletion failed');
+    customers.removeWhere((c) => c.id == customer.id);
+    await writeStore('customers', customers.map(customerToJson).toList());
+    notifyListeners();
+  }
+
+  Future<List<String>> uploadProductImages(String productId, List<String> dataUrls) async {
+    if (dataUrls.isEmpty) return const [];
+    if (_api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection is required to upload stock images.');
+    }
+    final res = await _api!.post('/api/products/images', {
+      'product_id': productId, 'images': dataUrls,
+    });
+    if (res == null || !res.ok || res.json is! Map) {
+      throw Exception((res?.json is Map ? (res!.json as Map)['error'] : null) ??
+          'Could not upload stock images.');
+    }
+    return ((res.json as Map)['urls'] as List? ?? const []).map((x) => '$x').toList();
+  }
+
   /// Attach real site photos (data URLs) to a MILS job.
   Future<void> attachMilsPhotos(String logId, List<String> dataUrls) async {
     if (dataUrls.isEmpty) return;
@@ -711,21 +857,21 @@ class AppStore extends ChangeNotifier {
   }
 
   /// Next document serial — SERVER-assigned when the backend is configured
-  /// (atomic RPC, paper-book continuity, passcode re-verified server-side);
+  /// (atomic RPC and paper-book continuity);
   /// local counter otherwise (offline dev).
   Future<int> nextDocSerial({
     required String type,
     required String customer,
     required double total,
-    required String passcode,
     String? verifyHash,
     String contact = '', // customer phone OR email — server rejects documents without one
+    String? issueKey,
   }) async {
     if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
       final res = await _api!.post('/api/docs/issue', {
         'type': type, 'customer': customer, 'total': total,
-        'hash': verifyHash ?? '', 'passcode': passcode,
-        'contact': contact,
+        'hash': verifyHash ?? '',
+        'contact': contact, 'issue_key': issueKey,
       });
       if (res != null && res.ok && res.json is Map) {
         final serial = _asInt((res.json as Map)['serial']);
@@ -736,7 +882,7 @@ class AppStore extends ChangeNotifier {
       }
       throw Exception(res == null
           ? 'Data API unreachable — document NOT issued offline'
-          : 'Document NOT issued — ${(res.json is Map ? (res.json as Map)['error'] : null) ?? 'server refused (check your Signature Passcode)'}');
+          : 'Document NOT issued — ${(res.json is Map ? (res.json as Map)['error'] : null) ?? 'server refused the request'}');
     }
     return SerialService.instance.next(type);
   }
@@ -785,7 +931,11 @@ class AppStore extends ChangeNotifier {
         receipts.add(Receipt(
           number: '${m['number'] ?? ''}',
           date: DateTime.tryParse('${m['date']}') ?? DateTime.now(),
-          customer: Customer(id: 'r', name: '${m['customer'] ?? ''}', isCorporate: false, phone: '', email: '', address: ''),
+          customer: _lookupCustomer(
+            customers,
+            m['customer_id'] as String?,
+            '${m['customer'] ?? ''}',
+          ),
           amount: _asInt(m['amount']),
           method: PaymentMethod.values.firstWhere((t) => t.name == m['method'], orElse: () => PaymentMethod.cash),
           forDoc: '${m['for_doc'] ?? ''}',
@@ -827,29 +977,6 @@ class AppStore extends ChangeNotifier {
       }
     }
     return true;
-  }
-
-  /// First run: import the owner-editable seed file bundled as an asset
-  /// (seed/products_seed.txt workflow — SPEC §8).
-
-  /// Owner sends an edited TXT back → Admin imports it here (Stock screen).
-  Future<int> importSeedCsv(String tsv) async {
-    final imported = parseSeedTsv(tsv);
-    var added = 0;
-    for (final p in imported) {
-      final idx = products.indexWhere((x) => x.id == p.id);
-      if (idx == -1) {
-        products.add(p);
-        added++;
-      } else {
-        products[idx] = p;
-      }
-    }
-    await writeStore('products', products.map(productToJson).toList());
-    enqueueSync('products', products.map(productToJson).toList());
-    unawaited(flushSyncQueue());
-    notifyListeners();
-    return added;
   }
 
   // ---------------------------------------------------------------- sync
@@ -937,15 +1064,23 @@ class AppStore extends ChangeNotifier {
 
   Future<void> _markAllKnown() async {
     await _loadSyncState();
-    await _markKnown('customers', customers.map(customerToJson));
-    await _markKnown('products', products.map(productToJson));
-    await _markKnown('sales', sales.map(saleToJson));
-    await _markKnown('transactions', transactions.map(txnToJson));
-    await _markKnown('receipts', receipts.map(receiptToJson));
-    await _markKnown('invoices', invoices.map(invoiceToJson));
-    await _markKnown('documents', docHistory.map((d) => d.toJson()));
-    await _markKnown('mils_logs', milsLogs.map(milsLogToJson));
-    await _markKnown('stock_adjustments', adjustments.map(adjToJson));
+    var changed = false;
+    void add(String table, Iterable<Map<String, dynamic>> rows) {
+      for (final row in rows) {
+        final key = _keyFor(table, row);
+        if (key != null && _known.add(key)) changed = true;
+      }
+    }
+    add('customers', customers.map(customerToJson));
+    add('products', products.map(productToJson));
+    add('sales', sales.map(saleToJson));
+    add('transactions', transactions.map(txnToJson));
+    add('receipts', receipts.map(receiptToJson));
+    add('invoices', invoices.map(invoiceToJson));
+    add('documents', docHistory.map((d) => d.toJson()));
+    add('mils_logs', milsLogs.map(milsLogToJson));
+    add('stock_adjustments', adjustments.map(adjToJson));
+    if (changed) await _saveSyncState();
   }
 
   /// Flags rows as changed so the next flush re-sends them (products carry
@@ -1046,8 +1181,11 @@ class AppStore extends ChangeNotifier {
         'receipts': pick('receipts', recRows, (r) => {
           'no': r['number'], 'created_at': r['date'], 'amount': r['amount'], 'method': r['method'],
           'source': '${r['for_doc']}'.startsWith('MTK-INV') ? 'invoice' : 'sale',
-          'reference': r['for_doc'], 'customer_name': r['customer'], 'issued_name': r['issued_by'],
-          'customer_signature': r['customer_signature'],
+          'reference': r['for_doc'], 'customer_id': custRef(r['customer_id']),
+          'customer_name': r['customer'],
+          'customer_contact': '${r['customer_phone']}'.isNotEmpty
+              ? r['customer_phone'] : r['customer_email'],
+          'issued_name': r['issued_by'], 'customer_signature': r['customer_signature'],
         }),
         'invoices': pick('invoices', invRows, (r) => {
           'no': r['number'], 'created_at': r['issued'], 'due': r['due'],
@@ -1109,6 +1247,7 @@ class AppStore extends ChangeNotifier {
     required String type,
     required int serial,
     required String customer,
+    String customerContact = '',
     required double total,
     required String signedBy,
     required String verifyHash,
@@ -1118,6 +1257,7 @@ class AppStore extends ChangeNotifier {
       type: type,
       serial: serial,
       customer: customer,
+      customerContact: customerContact,
       total: total,
       signedBy: signedBy,
       verifyHash: verifyHash,
@@ -1137,6 +1277,73 @@ class AppStore extends ChangeNotifier {
     return doc;
   }
 
+  /// A manually created payment receipt is also a money-ledger transaction.
+  /// Keep both records together so it immediately appears on Transactions and
+  /// can be reopened as its original receipt.
+  Future<void> recordGeneratedReceipt({
+    required int serial,
+    required DateTime date,
+    required Customer customer,
+    required int amount,
+    required PaymentMethod method,
+    required String purpose,
+    required String signedBy,
+    String customerSignature = '',
+  }) async {
+    final number = 'MTK-REC-${serial.toString().padLeft(9, '0')}';
+    if (receipts.any((receipt) => receipt.number == number)) return;
+
+    // Receipt entry is customer entry: reuse a matching customer, otherwise
+    // create and sync one automatically. Phone is the strongest practical
+    // identity; name is the fallback when no phone was supplied.
+    final normalizedName = customer.name.trim().toLowerCase();
+    final normalizedPhone = customer.phone.replaceAll(RegExp(r'\D'), '');
+    final matches = customers.where((candidate) {
+      final phone = candidate.phone.replaceAll(RegExp(r'\D'), '');
+      if (normalizedPhone.isNotEmpty && phone.isNotEmpty) {
+        return phone == normalizedPhone;
+      }
+      return candidate.name.trim().toLowerCase() == normalizedName;
+    }).toList();
+    final receiptCustomer = matches.isNotEmpty
+        ? matches.first
+        : Customer(
+            id: 'C-REC-${serial.toString().padLeft(9, '0')}',
+            name: customer.name.trim(),
+            isCorporate: customer.isCorporate,
+            phone: customer.phone.trim(),
+            email: customer.email.trim(),
+            address: customer.address.trim(),
+          );
+    if (matches.isEmpty) addCustomer(receiptCustomer);
+
+    transactions.add(Transaction(
+      id: 'TXN-REC-${serial.toString().padLeft(9, '0')}',
+      date: date,
+      type: TxnType.salePayment,
+      amount: amount,
+      method: method,
+      reference: number,
+    ));
+    receipts.add(Receipt(
+      number: number,
+      date: date,
+      customer: receiptCustomer,
+      amount: amount,
+      method: method,
+      forDoc: purpose,
+      signedBy: signedBy,
+      issuedBy: signedBy,
+      customerSignature: customerSignature,
+    ));
+    await writeStore('transactions', transactions.map(txnToJson).toList());
+    await writeStore('receipts', receipts.map(receiptToJson).toList());
+    // Wait for the cloud attempt before reporting completion. If offline, the
+    // local records remain pending and the normal reconnect sync retries them.
+    await flushSyncQueue();
+    notifyListeners();
+  }
+
   // ------------------------------------------------------------ settings
   Future<void> updateSettings({
     bool? vatEnabled,
@@ -1146,14 +1353,31 @@ class AppStore extends ChangeNotifier {
     // CEO-only — enforced again server-side (owner directive 2026-08-30)
     if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
       if (vatEnabled != null || vatRate != null) {
-        await _api!.post('/api/settings', {
-          'vatEnabled': vatEnabled, 'vatRate': vatRate, 'watermark': null,
+        final response = await _api!.post('/api/settings', {
+          'vatEnabled': vatEnabled, 'vatRate': vatRate,
+          'watermark': null,
         });
+        if (response == null || !response.ok) {
+          final message = response?.json is Map
+              ? '${(response!.json as Map)['error'] ?? 'Server rejected the setting'}'
+              : 'Server rejected the setting';
+          throw Exception(response == null
+              ? 'Server unavailable — setting was not changed'
+              : message);
+        }
       }
       if (serialReseed != null) {
         for (final e in serialReseed.entries) {
-          await _api!.post('/api/settings',
+          final response = await _api!.post('/api/settings',
               {'reseed': {'type': e.key, 'value': e.value}});
+          if (response == null || !response.ok) {
+            final message = response?.json is Map
+                ? '${(response!.json as Map)['error'] ?? 'Server rejected the serial'}'
+                : 'Server rejected the serial';
+            throw Exception(response == null
+                ? 'Server unavailable — serial was not changed'
+                : message);
+          }
         }
       }
     }
@@ -1183,17 +1407,21 @@ class AppStore extends ChangeNotifier {
   }
 
   Future<void> _persistAll() async {
-    await writeStore('products', products.map(productToJson).toList());
-    await writeStore('customers', customers.map(customerToJson).toList());
-    await writeStore('settings', settings.toJson());
-    await writeStore('serials', SerialService.instance.toJson());
-    await writeStore('sales', sales.map(saleToJson).toList());
-    await writeStore('adjustments', adjustments.map(adjToJson).toList());
-    await writeStore('mils_logs', milsLogs.map(milsLogToJson).toList());
-    await writeStore('transactions', transactions.map(txnToJson).toList());
-    await writeStore('receipts', receipts.map(receiptToJson).toList());
-    await writeStore('invoices', invoices.map(invoiceToJson).toList());
-    await writeStore('doc_history', docHistory.map((d) => d.toJson()).toList());
+    // Independent cache files are written concurrently. This removes the long
+    // serial disk-write tail from refresh without changing cloud authority.
+    await Future.wait([
+      writeStore('products', products.map(productToJson).toList()),
+      writeStore('customers', customers.map(customerToJson).toList()),
+      writeStore('settings', settings.toJson()),
+      writeStore('serials', SerialService.instance.toJson()),
+      writeStore('sales', sales.map(saleToJson).toList()),
+      writeStore('adjustments', adjustments.map(adjToJson).toList()),
+      writeStore('mils_logs', milsLogs.map(milsLogToJson).toList()),
+      writeStore('transactions', transactions.map(txnToJson).toList()),
+      writeStore('receipts', receipts.map(receiptToJson).toList()),
+      writeStore('invoices', invoices.map(invoiceToJson).toList()),
+      writeStore('doc_history', docHistory.map((d) => d.toJson()).toList()),
+    ]);
   }
 
   // ------------------------------------------------------------ analytics
@@ -1204,7 +1432,8 @@ class AppStore extends ChangeNotifier {
     for (final t in transactions) {
       if (from != null && t.date.isBefore(from)) continue;
       if (to != null && t.date.isAfter(to)) continue;
-      sum += t.isRefund ? -t.amount : t.amount;
+      if (t.isReceivable) continue; // recorded in ledger, recognised on payment
+      sum += (t.isRefund || t.type == TxnType.expense) ? -t.amount : t.amount;
     }
     return sum;
   }
@@ -1236,7 +1465,7 @@ class AppStore extends ChangeNotifier {
 
   /// Avg. transaction value = net revenue / paying transactions.
   int avgTransactionValue() {
-    final paying = transactions.where((t) => !t.isRefund).length;
+    final paying = transactions.where((t) => t.isPayment).length;
     return paying == 0 ? 0 : revenue() ~/ paying;
   }
 
@@ -1258,7 +1487,7 @@ class AppStore extends ChangeNotifier {
   Map<PaymentMethod, int> revenueByMethod() {
     final byMethod = <PaymentMethod, int>{};
     for (final t in transactions) {
-      if (t.isRefund) continue;
+      if (!t.isPayment) continue;
       byMethod[t.method] = (byMethod[t.method] ?? 0) + t.amount;
     }
     return byMethod;
@@ -1313,37 +1542,50 @@ class AppStore extends ChangeNotifier {
     int discount = 0,
     required String signedBy,
     String? customerSignature,
-    String? passcode,
+    required String issueKey,
   }) async {
     final now = DateTime.now();
     // SERVER-AUTHENTICATED SALE: stock check, pricing (server prices),
-    // decrement, transaction + receipt happen in ONE Supabase RPC. The
-    // passcode is re-verified against the bcrypt hash server-side. If the backend
-    // is unreachable we fall back to the offline path and sync later.
+    // decrement, transaction + receipt happen in one authoritative cloud
+    // request for CEO, Admin and Sales alike. No role receives a misleading
+    // local-success fallback.
     String? serverReceiptNo;
-    if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
-      try {
-        final res = await _api!.post('/api/sales', {
-          'customerId': customer.id.length > 20 ? customer.id : null,
-          'customer': customer.id.length > 20 ? null : {'name': customer.name, 'phone': customer.phone},
-          'method': method.name,
-          'items': [for (final i in items) {'product_id': i.product.id, 'qty': i.qty}],
-          'discount': discount,
-          'customer_signature': customerSignature,
-          'passcode': passcode ?? '',
-        });
-        if (res != null && res.ok && res.json is Map) {
-          serverReceiptNo = '${(res.json as Map)['receipt_no'] ?? ''}';
-        } else if (res != null) {
-          throw Exception((res.json is Map ? (res.json as Map)['error'] : null) ?? 'sale rejected');
-        }
-      } catch (e) {
-        debugPrint('completeSale: server refused — offline fallback (${e.toString().split('\n').first})');
-        serverReceiptNo = null;
+    String? serverInvoiceNo;
+    String? serverSaleId;
+    var serverApplied = false;
+    if (!Env.apiConfigured || _api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection and sign-in are required. Sale was not recorded.');
+    }
+    {
+      final res = await _api!.post('/api/sales', {
+        'customerId': customer.id.length > 20 ? customer.id : null,
+        'customer': customer.id.length > 20 ? null : {
+          'name': customer.name, 'phone': customer.phone,
+          'email': customer.email, 'address': customer.address,
+        },
+        'customer_contact': customer.phone.isNotEmpty ? customer.phone : customer.email,
+        'method': method.name,
+        'items': [for (final i in items) {'product_id': i.product.id, 'qty': i.qty}],
+        'discount': discount,
+        'customer_signature': customerSignature,
+        'issue_key': issueKey,
+      });
+      if (res == null) {
+        throw Exception('Cloud server is unreachable. Sale was not recorded; please retry.');
       }
+      if (!res.ok || res.json is! Map || (res.json as Map)['server_applied'] != true) {
+        throw Exception((res.json is Map ? (res.json as Map)['error'] : null) ?? 'Sale rejected by server');
+      }
+      serverApplied = true;
+      final body = res.json as Map;
+      serverSaleId = '${body['sale_id'] ?? ''}';
+      final rawReceipt = body['receipt_no'];
+      final rawInvoice = body['invoice_no'];
+      serverReceiptNo = rawReceipt == null ? null : '$rawReceipt';
+      serverInvoiceNo = rawInvoice == null ? null : '$rawInvoice';
     }
     final sale = Sale(
-      id: 'S${sales.length + 1}',
+      id: serverSaleId!.isEmpty ? 'S${sales.length + 1}' : serverSaleId,
       date: now,
       customer: customer,
       items: List.of(items),
@@ -1358,7 +1600,16 @@ class AppStore extends ChangeNotifier {
       }
     }
     if (method == PaymentMethod.credit) {
-      final number = 'MTK-INV-${(invoices.length + 1).toString().padLeft(4, '0')}';
+      final number = serverInvoiceNo ??
+          'MTK-INV-${(invoices.length + 1).toString().padLeft(9, '0')}';
+      transactions.add(Transaction(
+        id: 'TXN-${(transactions.length + 1).toString().padLeft(4, '0')}',
+        date: now,
+        type: TxnType.creditSale,
+        amount: sale.total,
+        method: PaymentMethod.credit,
+        reference: number,
+      ));
       invoices.add(Invoice(
         number: number,
         issued: now,
@@ -1371,10 +1622,22 @@ class AppStore extends ChangeNotifier {
           customer: customer, signedBy: signedBy,
           receiptNo: serverReceiptNo, customerSignature: customerSignature);
     }
-    final serverApplied = serverReceiptNo != null && serverReceiptNo.isNotEmpty;
     await _persistSaleSide(sale, enqueue: !serverApplied);
     unawaited(addLocalNotification('transaction', 'Sale recorded',
         '$signedBy recorded a ${fmt.naira(sale.total)} sale for ${customer.name}', sale.id));
+    for (final item in items) {
+      final matches = products.where((p) => p.id == item.product.id).toList();
+      final product = matches.isEmpty ? null : matches.first;
+      if (product != null && !product.isService && product.qtyOnHand <= product.reorderLevel) {
+        unawaited(addLocalNotification(
+          'stock',
+          'Low stock warning',
+          '${product.name} has ${product.qtyOnHand} ${product.unit} remaining '
+              '(reorder level ${product.reorderLevel}).',
+          product.id,
+        ));
+      }
+    }
     notifyListeners();
     pushHomeWidgetStats();
   }
@@ -1391,21 +1654,22 @@ class AppStore extends ChangeNotifier {
       // the server already holds this sale + its receipt/transaction/invoice
       await _markKnown('sales', [saleToJson(sale)]);
       if (transactions.isNotEmpty) await _markKnown('transactions', [txnToJson(transactions.last)]);
-      if (receipts.isNotEmpty) await _markKnown('receipts', [receiptToJson(receipts.last)]);
+      if (sale.method != PaymentMethod.credit && receipts.isNotEmpty) {
+        await _markKnown('receipts', [receiptToJson(receipts.last)]);
+      }
       if (sale.method == PaymentMethod.credit && invoices.isNotEmpty) {
         await _markKnown('invoices', [invoiceToJson(invoices.last)]);
       }
     }
   }
 
-  Future<void> payInvoice(Invoice invoice, int amount, {required String signedBy, String? passcode}) async {
+  Future<void> payInvoice(Invoice invoice, int amount, {required String signedBy}) async {
     final idx = invoices.indexOf(invoice);
     final now = DateTime.now();
     String? serverReceiptNo;
     if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
       final res = await _api!.post('/api/invoices/pay', {
         'no': invoice.number, 'amount': amount, 'method': 'transfer',
-        'passcode': passcode ?? '',
       });
       if (res != null && res.ok && res.json is Map) {
         serverReceiptNo = '${(res.json as Map)['receipt_no'] ?? ''}';
@@ -1614,10 +1878,16 @@ class AppStore extends ChangeNotifier {
 // Lightweight JSON shims kept beside the store so models stay dependency-free.
 
 Map<String, dynamic> productToJson(Product p) => {
-      'id': p.id, 'name': p.name, 'category': p.category.name,
+      'id': p.id, 'name': p.name, 'brand': p.brand, 'category': p.category.name,
       'cost_price': p.costPrice, 'selling_price': p.sellingPrice,
       'qty_on_hand': p.qtyOnHand, 'reorder_level': p.reorderLevel,
-      'unit': p.unit, 'is_service': p.isService,
+      'unit': p.unit,
+      'length': p.length, 'length_unit': p.lengthUnit,
+      'width': p.width, 'width_unit': p.widthUnit,
+      'size': p.size, 'size_unit': p.sizeUnit,
+      'weight': p.weight, 'weight_unit': p.weightUnit,
+      'image_urls': p.imageUrls,
+      'is_service': p.isService,
     };
 
 List<Product> parseProducts(dynamic raw) {
@@ -1626,7 +1896,7 @@ List<Product> parseProducts(dynamic raw) {
     final m = (e as Map).cast<String, dynamic>();
     return Product(
       id: '${m['id'] ?? m['ID'] ?? ''}',
-      name: '${m['name'] ?? m['NAME'] ?? ''}',
+      name: '${m['name'] ?? m['NAME'] ?? ''}', brand: '${m['brand'] ?? m['BRAND'] ?? ''}',
       category: ProductCategory.values.firstWhere(
         (c) => c.name == (m['category'] ?? ''), orElse: () => ProductCategory.fire),
       costPrice: _asInt(m['cost_price'] ?? m['COST PRICE (NGN)']),
@@ -1634,6 +1904,11 @@ List<Product> parseProducts(dynamic raw) {
       qtyOnHand: _asInt(m['qty_on_hand'] ?? m['QTY / OPENING BALANCE']),
       reorderLevel: _asInt(m['reorder_level'] ?? m['REORDER LEVEL']),
       unit: '${m['unit'] ?? 'pcs'}',
+      length: (m['length'] as num?)?.toDouble(), lengthUnit: '${m['length_unit'] ?? ''}',
+      width: (m['width'] as num?)?.toDouble(), widthUnit: '${m['width_unit'] ?? ''}',
+      size: (m['size'] as num?)?.toDouble(), sizeUnit: '${m['size_unit'] ?? ''}',
+      weight: (m['weight'] as num?)?.toDouble(), weightUnit: '${m['weight_unit'] ?? ''}',
+      imageUrls: (m['image_urls'] as List? ?? const []).map((x) => '$x').toList(),
       isService: m['is_service'] == true,
     );
   }).toList();
@@ -1667,7 +1942,9 @@ Map<String, dynamic> txnToJson(Transaction t) => {
 Map<String, dynamic> receiptToJson(Receipt r) => {
       'number': r.number, 'date': r.date.toIso8601String(),
       'customer_signature': r.customerSignature,
-      'customer': r.customer.name, 'amount': r.amount,
+      'customer': r.customer.name, 'customer_id': r.customer.id,
+      'customer_phone': r.customer.phone, 'customer_email': r.customer.email,
+      'customer_address': r.customer.address, 'amount': r.amount,
       'method': r.method.name, 'for_doc': r.forDoc,
       'signed_by': r.signedBy, 'issued_by': r.issuedBy,
     };
@@ -1884,14 +2161,23 @@ Map<String, dynamic> milsLogToJson(MaintenanceLog l) => {
 class StoreSettings {
   final bool vatEnabled;
   final double vatRate;
-  StoreSettings({this.vatEnabled = false, this.vatRate = 0.075});
+  StoreSettings({
+    this.vatEnabled = false,
+    this.vatRate = 0.075,
+  });
 
-  StoreSettings copyWith({bool? vatEnabled, double? vatRate}) => StoreSettings(
+  StoreSettings copyWith({
+    bool? vatEnabled,
+    double? vatRate,
+  }) => StoreSettings(
         vatEnabled: vatEnabled ?? this.vatEnabled,
         vatRate: vatRate ?? this.vatRate,
       );
 
-  Map<String, dynamic> toJson() => {'vat_enabled': vatEnabled, 'vat_rate': vatRate};
+  Map<String, dynamic> toJson() => {
+        'vat_enabled': vatEnabled,
+        'vat_rate': vatRate,
+      };
   static StoreSettings fromJson(Map<String, dynamic> j) => StoreSettings(
         vatEnabled: j['vat_enabled'] == true,
         vatRate: (j['vat_rate'] as num?)?.toDouble() ?? 0.075,

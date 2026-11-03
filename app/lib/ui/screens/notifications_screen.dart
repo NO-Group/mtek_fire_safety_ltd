@@ -5,6 +5,7 @@ import '../../core/theme.dart';
 import '../../data/auth_store.dart';
 import '../../data/models.dart';
 import '../../data/store.dart';
+import '../signature_dialog.dart';
 import '../widgets.dart';
 
 /// NOTIFICATIONS — every signed-in user (CEO, Admin, Sales) sees a live feed
@@ -38,6 +39,8 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
         'transaction' => Icons.point_of_sale_outlined,
         'document' => Icons.description_outlined,
         'stock' => Icons.inventory_2_outlined,
+        'stockApproval' => Icons.approval_outlined,
+        'voucherApproval' => Icons.payments_outlined,
         'customer' => Icons.person_add_alt_1_outlined,
         'product' => Icons.category_outlined,
         'mils' => Icons.build_circle_outlined,
@@ -85,15 +88,18 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
             child: Card(
               clipBehavior: Clip.antiAlias,
               child: list.isEmpty
-                  ? const Center(
+                  ? Center(
                       child: Padding(
                         padding: EdgeInsets.all(24),
-                        child: Text('No notifications yet', style: TextStyle(color: Mtek.gray500)),
+                        child: Text('No notifications yet', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                       ),
                     )
-                  : ListView.separated(
+                  : RefreshIndicator(
+                      onRefresh: _refresh,
+                      child: ListView.separated(
+                      physics: const AlwaysScrollableScrollPhysics(),
                       itemCount: list.length,
-                      separatorBuilder: (_, __) => const Divider(height: 1, color: Mtek.gray100),
+                      separatorBuilder: (_, __) => const Divider(height: 1),
                       itemBuilder: (context, i) {
                         final n = list[i];
                         final read = uid.isNotEmpty && n.isReadBy(uid);
@@ -107,21 +113,78 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
                           subtitle: Text('${n.message}\n${fmt.fmtDateTime(n.createdAt)} · ${n.createdByName}',
                               style: const TextStyle(fontSize: 12.5)),
                           isThreeLine: true,
-                          trailing: n.createdBy == AuthStore.instance.remoteSignInUid && canAnnounce
-                              ? TextButton(
-                                  onPressed: () => _showReadReceipts(context, n),
-                                  child: Text('Read ${n.readBy.length}'),
+                          trailing: (n.kind == 'stockApproval' || n.kind == 'voucherApproval') && AuthStore.instance.isCeo
+                              ? FilledButton.icon(
+                                  onPressed: _loading ? null : () => n.kind == 'stockApproval'
+                                      ? _approveStockReceipt(n) : _approvePaymentVoucher(n),
+                                  icon: const Icon(Icons.draw_outlined, size: 16),
+                                  label: Text(n.kind == 'voucherApproval' ? 'Approve & Pay' : 'Approve'),
                                 )
-                              : (read ? null : const Icon(Icons.circle, size: 9, color: Mtek.brand600)),
+                              : n.createdBy == AuthStore.instance.remoteSignInUid && canAnnounce
+                                  ? TextButton(
+                                      onPressed: () => _showReadReceipts(context, n),
+                                      child: Text('Read ${n.readBy.length}'),
+                                    )
+                                  : (read ? null : const Icon(Icons.circle, size: 9, color: Mtek.brand600)),
                           onTap: () => AppStore.instance.markNotificationRead(n.id),
                         );
                       },
                     ),
+                  ),
             ),
           ),
         ],
       ),
     );
+  }
+
+  Future<void> _approvePaymentVoucher(AppNotification notification) async {
+    final signer = await confirmSignature(context, force: true);
+    if (signer == null || !mounted) return;
+    setState(() => _loading = true);
+    final response = await AppStore.instance.api?.post('/api/payment-vouchers/approve', {
+      'id': notification.ref,
+    });
+    if (response != null && response.ok) {
+      await AppStore.instance.markNotificationRead(notification.id);
+      await AppStore.instance.refreshRemote();
+      await AppStore.instance.refreshNotifications();
+    }
+    if (!mounted) return;
+    setState(() => _loading = false);
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      backgroundColor: response != null && response.ok ? Mtek.success : Mtek.danger,
+      content: Text(response != null && response.ok ? 'Payment Voucher approved and posted as expenditure.' :
+        '${response?.json is Map ? (response!.json as Map)['error'] : 'Approval failed.'}'),
+    ));
+  }
+
+  Future<void> _approveStockReceipt(AppNotification notification) async {
+    // Approval is deliberately force-authenticated: the CEO must enter the
+    final signer = await confirmSignature(context, force: true);
+    if (signer == null || !mounted) return;
+    setState(() => _loading = true);
+    final response = await AppStore.instance.api?.post(
+      '/api/stock-receipts/approve',
+      {
+        'id': notification.ref,
+        'approval_signature': signer.signaturePng ?? '',
+      },
+    );
+    if (response != null && response.ok) {
+      await AppStore.instance.markNotificationRead(notification.id);
+      await AppStore.instance.refreshRemote();
+      await AppStore.instance.refreshNotifications();
+    }
+    if (!mounted) return;
+    setState(() => _loading = false);
+    final message = response != null && response.ok
+        ? 'Stock Receipt approved. Net quantities were added to stock.'
+        : '${response?.json is Map ? (response!.json as Map)['error'] : 'Approval failed — check the connection and try again.'}';
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      backgroundColor: response != null && response.ok ? Mtek.success : Mtek.danger,
+      content: Text(message),
+    ));
   }
 
   void _showReadReceipts(BuildContext context, AppNotification n) {
@@ -138,12 +201,12 @@ class _NotificationsScreenState extends State<NotificationsScreen> {
               Text(n.title, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
               const SizedBox(height: 4),
               Text('Read by ${n.readBy.length} staff member${n.readBy.length == 1 ? '' : 's'}',
-                  style: const TextStyle(color: Mtek.gray500, fontSize: 12.5)),
+                  style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12.5)),
               const SizedBox(height: 10),
               if (n.readBy.isEmpty)
-                const Padding(
+                Padding(
                   padding: EdgeInsets.symmetric(vertical: 12),
-                  child: Text('Nobody has read this yet.', style: TextStyle(color: Mtek.gray500)),
+                  child: Text('Nobody has read this yet.', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
                 )
               else
                 ...n.readBy.map((r) => ListTile(

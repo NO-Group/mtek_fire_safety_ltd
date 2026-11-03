@@ -1,14 +1,20 @@
+import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
 
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart' show rootBundle;
+import 'package:pdf/pdf.dart';
+import 'package:pdf/widgets.dart' as pw;
 
 import '../../core/format.dart' as fmt;
+import '../../core/phone.dart';
 import '../../core/theme.dart';
 import '../widgets.dart';
 import '../../data/auth_store.dart';
 import '../../data/env.dart';
+import '../../data/local_store.dart';
+import '../../data/models.dart';
 import '../../data/store.dart';
 import '../signature_pad.dart';
 import '../../documents/doc_models.dart';
@@ -21,7 +27,7 @@ import '../signature_dialog.dart';
 
 /// DOCUMENT GENERATOR (SPEC §12, Phase A): document-type switcher →
 /// per-type form state (context preserved) → validation → Signature
-/// Passcode gate → PDF build → share via WhatsApp/email (fallback save).
+/// PDF build → share via WhatsApp/email (fallback save).
 class GeneratorScreen extends StatefulWidget {
   final DocType initialType;
   const GeneratorScreen({super.key, this.initialType = DocType.receipt});
@@ -30,13 +36,111 @@ class GeneratorScreen extends StatefulWidget {
   State<GeneratorScreen> createState() => _GeneratorScreenState();
 }
 
-class _GeneratorScreenState extends State<GeneratorScreen> {
+class _GeneratorScreenState extends State<GeneratorScreen> with WidgetsBindingObserver {
+  static const _receiptDraftKey = 'document_draft_receipt';
   DocType _type = DocType.receipt;
+  Timer? _draftTimer;
+  bool _receiptIssued = false;
+  bool _generating = false;
+  final Map<DocType, ({Uint8List bytes, String filename, String label, int serial, String signer})>
+      _signedPdfs = {};
+  final Map<DocType, String> _issueKeys = {};
 
   @override
   void initState() {
     super.initState();
     _type = widget.initialType;
+    WidgetsBinding.instance.addObserver(this);
+    for (final controller in [_rName, _rAddr, _rPhone, _rEmail, _rAmount, _rFor, _rIrn]) {
+      controller.addListener(_scheduleReceiptDraft);
+    }
+    unawaited(_restoreReceiptDraft());
+    unawaited(_restoreSignedPdfs());
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.inactive ||
+        state == AppLifecycleState.paused ||
+        state == AppLifecycleState.detached) {
+      unawaited(_saveReceiptDraft());
+    }
+  }
+
+  void _scheduleReceiptDraft() {
+    _draftTimer?.cancel();
+    _draftTimer = Timer(const Duration(milliseconds: 350), _saveReceiptDraft);
+  }
+
+  Future<void> _saveReceiptDraft() async {
+    if (_receiptIssued) return;
+    final values = [_rName.text, _rAddr.text, _rPhone.text, _rEmail.text,
+      _rAmount.text, _rFor.text, _rIrn.text];
+    if (values.every((value) => value.trim().isEmpty)) return;
+    await localWrite(_receiptDraftKey, jsonEncode({
+      'name': _rName.text, 'address': _rAddr.text, 'phone': _rPhone.text,
+      'email': _rEmail.text, 'amount': _rAmount.text,
+      'purpose': _rFor.text, 'irn': _rIrn.text,
+      'method': _receipt.method, 'saved_at': DateTime.now().toIso8601String(),
+    }));
+  }
+
+  Future<void> _restoreReceiptDraft() async {
+    final raw = await localRead(_receiptDraftKey);
+    if (raw == null || raw.isEmpty) return;
+    try {
+      final draft = (jsonDecode(raw) as Map).cast<String, dynamic>();
+      _rName.text = '${draft['name'] ?? ''}';
+      _rAddr.text = '${draft['address'] ?? ''}';
+      _rPhone.text = '${draft['phone'] ?? ''}';
+      _rEmail.text = '${draft['email'] ?? ''}';
+      _rAmount.text = '${draft['amount'] ?? ''}';
+      _rFor.text = '${draft['purpose'] ?? ''}';
+      _rIrn.text = '${draft['irn'] ?? ''}';
+      _receipt.method = '${draft['method'] ?? 'Cash'}';
+      _syncControllersToModel();
+      if (mounted) setState(() {});
+    } catch (_) {
+      await localWrite(_receiptDraftKey, '');
+    }
+  }
+
+  Future<void> _restoreSignedPdfs() async {
+    for (final type in DocType.values) {
+      final raw = await localRead('signed_pdf_${type.name}');
+      if (raw == null || raw.isEmpty) continue;
+      try {
+        final value = (jsonDecode(raw) as Map).cast<String, dynamic>();
+        _signedPdfs[type] = (
+          bytes: base64Decode('${value['bytes']}'), filename: '${value['filename']}',
+          label: '${value['label']}', serial: value['serial'] as int,
+          signer: '${value['signer']}',
+        );
+      } catch (_) {}
+    }
+    if (mounted) setState(() {});
+  }
+
+  Future<void> _saveSignedPdf(DocType type,
+      ({Uint8List bytes, String filename, String label, int serial, String signer}) pdf) =>
+    localWrite('signed_pdf_${type.name}', jsonEncode({
+      'bytes': base64Encode(pdf.bytes), 'filename': pdf.filename,
+      'label': pdf.label, 'serial': pdf.serial, 'signer': pdf.signer,
+    }));
+
+  Future<void> _startNewDocument() async {
+    _signedPdfs.remove(_type);
+    _issueKeys.remove(_type);
+    await localWrite('signed_pdf_${_type.name}', '');
+    if (mounted) setState(() {});
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _draftTimer?.cancel();
+    unawaited(_saveReceiptDraft());
+    super.dispose();
   }
 
   // One live form state per type — switching tabs keeps context.
@@ -73,7 +177,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     // crushed layouts. Give the standalone route its own Scaffold + AppBar.
     if (Scaffold.maybeOf(context) != null) return body;
     return Scaffold(
-      backgroundColor: Mtek.gray50,
+      backgroundColor: Theme.of(context).scaffoldBackgroundColor,
       appBar: AppBar(
         title: Text('New ${_labels[_type] ?? 'document'}'),
       ),
@@ -116,7 +220,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       avatar: Icon(ic, size: 15, color: _type == t ? Mtek.brand600 : Mtek.gray500),
                       label: Text(lb),
                       selected: _type == t,
-                      selectedColor: Mtek.brandTint,
+                      selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
                       onSelected: (_) => setState(() => _type = t),
                     ),
                 ],
@@ -150,15 +254,35 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                       style: const TextStyle(color: Mtek.danger, fontWeight: FontWeight.w600)),
                 ),
               FilledButton.icon(
-                icon: const Icon(Icons.draw_outlined),
-                label: const Text('Sign & generate PDF'),
-                onPressed: _generate,
+                icon: Icon(_signedPdfs.containsKey(_type)
+                    ? Icons.verified_outlined : Icons.draw_outlined),
+                label: Text(_signedPdfs.containsKey(_type)
+                    ? 'Signed — share PDF' : (_generating ? 'Generating…' : 'Sign & generate PDF')),
+                onPressed: _generating ? null : () {
+                  final signed = _signedPdfs[_type];
+                  if (signed != null) {
+                    _showPdfReady(bytes: signed.bytes, filename: signed.filename,
+                      docLabel: signed.label, serial: signed.serial, signerName: signed.signer);
+                  } else {
+                    _generate();
+                  }
+                },
+              ),
+              if (_signedPdfs.containsKey(_type))
+                TextButton.icon(onPressed: _startNewDocument,
+                  icon: const Icon(Icons.note_add_outlined),
+                  label: const Text('Start a new document')),
+              const SizedBox(height: 8),
+              OutlinedButton.icon(
+                onPressed: _generating ? null : _accountDetailsPdf,
+                icon: const Icon(Icons.account_balance_outlined),
+                label: const Text('Share bank account details PDF'),
               ),
               const SizedBox(height: 8),
-              const Text(
-                'Generation requires your Signature Passcode · PDF carries the corporate header, '
+              Text(
+                'PDF carries the corporate header, '
                 'watermark, your signature stamp and a verification QR.',
-                style: TextStyle(fontSize: 11, color: Mtek.gray500),
+                style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant),
                 textAlign: TextAlign.center,
               ),
             ],
@@ -177,12 +301,14 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     String? hint,
     ValueChanged<String>? onChanged,
     bool enabled = true,
+    int maxLines = 1,
   }) {
     return Padding(
       padding: const EdgeInsets.only(bottom: 10),
       child: TextField(
         controller: controller,
         keyboardType: keyboard,
+        maxLines: maxLines,
         enabled: enabled,
         decoration: InputDecoration(labelText: label, hintText: hint),
         onChanged: onChanged,
@@ -196,12 +322,12 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       child: Row(children: [
         // Flexible (not bare Text + Spacer) so a long label OR a long value
         // (e.g. "Amount in words") wraps instead of overflowing the row.
-        Flexible(child: Text(label, style: const TextStyle(color: Mtek.gray500, fontSize: 13))),
+        Flexible(child: Text(label, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 13))),
         const SizedBox(width: 10),
         Flexible(
           child: Text(value,
               textAlign: TextAlign.end,
-              style: TextStyle(fontSize: strong ? 17 : 14, fontWeight: FontWeight.w800, color: color ?? Mtek.ink)),
+              style: TextStyle(fontSize: strong ? 17 : 14, fontWeight: FontWeight.w800, color: color ?? Theme.of(context).colorScheme.onSurface)),
         ),
       ]),
     );
@@ -260,8 +386,9 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       margin: const EdgeInsets.only(bottom: 10),
       child: ListTile(
         leading: current.isEmpty
-            ? const Icon(Icons.draw, color: Mtek.navy700)
-            : Image.memory(base64Decode(current.split(',').last), width: 64),
+            ? const Icon(Icons.draw)
+            : AppImage(source: current, title: label,
+                details: 'Captured customer signature', width: 64, height: 44, fit: BoxFit.contain),
         title: Text(label, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w700)),
         subtitle: Text(current.isEmpty ? 'They sign here on the device — stored with the document'
                                         : 'Captured — tap to replace', style: const TextStyle(fontSize: 11)),
@@ -284,7 +411,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       _field(_rIrn, 'IRN (Invoice Reference Number)', onChanged: (v) => _receipt.irn = v),
       _field(_rName, 'Customer name *', onChanged: (v) => _receipt.name = v),
       _field(_rAddr, 'Address', onChanged: (v) => _receipt.address = v),
-      _field(_rPhone, 'Phone No. or Email (to send the PDF) *', keyboard: TextInputType.phone, onChanged: (v) => _receipt.phone = v),
+      _field(_rPhone, 'Phone with country code (or use Email below)', keyboard: TextInputType.phone, onChanged: (v) => _receipt.phone = v),
       _field(_rEmail, 'Email (optional if phone given)', keyboard: TextInputType.emailAddress, onChanged: (v) => _receipt.customerEmail = v),
       _field(_rFor, 'Being Payment for', hint: 'e.g. Refill of 24 × 6kg extinguishers', onChanged: (v) => _receipt.beingPaymentFor = v),
       _field(_rAmount, 'The Sum of (₦) *', keyboard: const TextInputType.numberWithOptions(decimal: true),
@@ -300,8 +427,11 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             ChoiceChip(
               label: Text(m),
               selected: _receipt.method == m,
-              selectedColor: Mtek.brandTint,
-              onSelected: (_) => setState(() => _receipt.method = m),
+              selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
+              onSelected: (_) {
+                setState(() => _receipt.method = m);
+                _scheduleReceiptDraft();
+              },
             ),
         ],
       ),
@@ -315,7 +445,8 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
 
   final _iName = TextEditingController(), _iAddr = TextEditingController(), _iPhone = TextEditingController(), _iEmail = TextEditingController(),
       _iMils = TextEditingController(), _iRec = TextEditingController(), _iLpo = TextEditingController(),
-      _iAdvance = TextEditingController();
+      _iAdvance = TextEditingController(), _iDiscount = TextEditingController(), _iVatRate = TextEditingController(text: '7.5'),
+      _iTerms = TextEditingController(), _iNotes = TextEditingController(), _iPayment = TextEditingController();
 
   List<Widget> _invoiceForm() {
     return [
@@ -329,7 +460,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             ChoiceChip(
               label: Text(variant),
               selected: _invoice.variant == variant,
-              selectedColor: Mtek.brandTint,
+              selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
               onSelected: (_) => setState(() => _invoice.variant = variant),
             ),
           FilterChip(
@@ -352,7 +483,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       _field(_iLpo, 'L.P.O. No', onChanged: (v) => _invoice.lpoNo = v),
       _field(_iName, 'Customer name *', onChanged: (v) => _invoice.name = v),
       _field(_iAddr, 'Address', onChanged: (v) => _invoice.address = v),
-      _field(_iPhone, 'Phone No. or Email (to send the PDF) *', keyboard: TextInputType.phone, onChanged: (v) => _invoice.phone = v),
+      _field(_iPhone, 'Phone with country code (or use Email below)', keyboard: TextInputType.phone, onChanged: (v) => _invoice.phone = v),
       _field(_iEmail, 'Email (optional if phone given)', keyboard: TextInputType.emailAddress, onChanged: (v) => _invoice.customerEmail = v),
       const SizedBox(height: 6),
       const SectionTitle('Itemised ledger'),
@@ -363,12 +494,28 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
         label: const Text('Add row'),
       ),
       const SizedBox(height: 8),
-      _summaryTile('Subtotal', fmt.naira(_invoice.subtotal)),
-      _summaryTile('7.5% VAT', fmt.naira(_invoice.vat)),
+      _field(_iDiscount, 'Discount (₦, optional)', keyboard: const TextInputType.numberWithOptions(decimal: true),
+        onChanged: (v) => setState(() => _invoice.discount = double.tryParse(v) ?? 0)),
+      SwitchListTile.adaptive(
+        contentPadding: EdgeInsets.zero,
+        title: Text('Apply ${(_invoice.vatRate * 100).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}% VAT'),
+        value: _invoice.vatEnabled,
+        onChanged: (value) => setState(() => _invoice.vatEnabled = value),
+      ),
+      if (_invoice.vatEnabled) _field(_iVatRate, 'VAT rate (%)',
+        keyboard: const TextInputType.numberWithOptions(decimal: true),
+        onChanged: (v) => setState(() => _invoice.vatRate = (double.tryParse(v) ?? 0) / 100)),
+      _summaryTile('SUBTOTAL', fmt.naira(_invoice.subtotal)),
+      if (_invoice.discount > 0) _summaryTile('Discount', '-${fmt.naira(_invoice.discount)}'),
+      _summaryTile('TOTAL (before VAT)', fmt.naira(_invoice.total), strong: true),
+      if (_invoice.vatEnabled) _summaryTile('${(_invoice.vatRate * 100).toStringAsFixed(2)}% VAT', fmt.naira(_invoice.vat)),
       _summaryTile('GRAND TOTAL', fmt.naira(_invoice.grandTotal), strong: true, color: Mtek.brand700),
       _field(_iAdvance, 'Advance Payment (₦)', keyboard: const TextInputType.numberWithOptions(decimal: true),
           onChanged: (v) => setState(() => _invoice.advancePayment = double.tryParse(v) ?? 0)),
       _summaryTile('Balance Payment', fmt.naira(_invoice.balance), strong: true, color: Mtek.danger),
+      _field(_iTerms, 'Payment terms (optional)', onChanged: (v) => _invoice.paymentTerms = v),
+      _field(_iPayment, 'Payment / bank instructions (optional)', maxLines: 2, onChanged: (v) => _invoice.paymentInstructions = v),
+      _field(_iNotes, 'Notes (optional)', maxLines: 3, onChanged: (v) => _invoice.notes = v),
       _summaryTile('Amount in words', _invoice.amountInWords),
     ];
   }
@@ -470,7 +617,8 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
 
   final _mName = TextEditingController(), _mAddr = TextEditingController(), _mPhone = TextEditingController(), _mEmail = TextEditingController(),
       _mInvoiceNo = TextEditingController(), _mReceiptNo = TextEditingController(), _mLpo = TextEditingController(),
-      _mAdvance = TextEditingController();
+      _mAdvance = TextEditingController(), _mDiscount = TextEditingController(), _mVatRate = TextEditingController(text: '7.5'),
+      _mTerms = TextEditingController(), _mNotes = TextEditingController(), _mPayment = TextEditingController();
 
   List<Widget> _milsForm() {
     return [
@@ -501,7 +649,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
             FilterChip(
               label: Text(c),
               selected: (_mils.componentQty[c] ?? 0) > 0,
-              selectedColor: Mtek.brandTint,
+              selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
               onSelected: (on) => setState(() {
                 _mils.componentQty[c] = on ? 1 : 0;
                 if (!on) _mils.componentRate.remove(c);
@@ -514,16 +662,32 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       const SizedBox(height: 10),
       _field(_mName, "Customer's Name *", onChanged: (v) => _mils.name = v),
       _field(_mAddr, 'Address', onChanged: (v) => _mils.address = v),
-      _field(_mPhone, 'Phone Number or Email (to send the PDF) *', keyboard: TextInputType.phone, onChanged: (v) => _mils.phone = v),
+      _field(_mPhone, 'Phone with country code (or use Email below)', keyboard: TextInputType.phone, onChanged: (v) => _mils.phone = v),
       _field(_mEmail, 'Email (optional if phone given)', keyboard: TextInputType.emailAddress, onChanged: (v) => _mils.customerEmail = v),
       const SizedBox(height: 6),
-      _summaryTile('Subtotal', fmt.naira(_mils.subtotal)),
-      _summaryTile('VAT', fmt.naira(_mils.vat)),
+      _field(_mDiscount, 'Discount (₦, optional)', keyboard: const TextInputType.numberWithOptions(decimal: true),
+        onChanged: (v) => setState(() => _mils.discount = double.tryParse(v) ?? 0)),
+      SwitchListTile.adaptive(
+        contentPadding: EdgeInsets.zero,
+        title: Text('Apply ${(_mils.vatRate * 100).toStringAsFixed(2).replaceFirst(RegExp(r'\.?0+$'), '')}% VAT'),
+        value: _mils.vatEnabled,
+        onChanged: (value) => setState(() => _mils.vatEnabled = value),
+      ),
+      if (_mils.vatEnabled) _field(_mVatRate, 'VAT rate (%)',
+        keyboard: const TextInputType.numberWithOptions(decimal: true),
+        onChanged: (v) => setState(() => _mils.vatRate = (double.tryParse(v) ?? 0) / 100)),
+      _summaryTile('SUBTOTAL', fmt.naira(_mils.subtotal)),
+      if (_mils.discount > 0) _summaryTile('Discount', '-${fmt.naira(_mils.discount)}'),
+      _summaryTile('TOTAL (before VAT)', fmt.naira(_mils.total), strong: true),
+      if (_mils.vatEnabled) _summaryTile('${(_mils.vatRate * 100).toStringAsFixed(2)}% VAT', fmt.naira(_mils.vat)),
       _summaryTile('GRAND TOTAL', fmt.naira(_mils.grandTotal), strong: true, color: Mtek.brand700),
       _field(_mAdvance, 'Advance Payment (₦) — min 50% required by policy',
           keyboard: const TextInputType.numberWithOptions(decimal: true),
           onChanged: (v) => _mils.advancePayment = double.tryParse(v) ?? 0),
       _summaryTile('Balance Total', fmt.naira(_mils.balance), strong: true, color: Mtek.danger),
+      _field(_mTerms, 'Payment terms (optional)', onChanged: (v) => _mils.paymentTerms = v),
+      _field(_mPayment, 'Payment / bank instructions (optional)', maxLines: 2, onChanged: (v) => _mils.paymentInstructions = v),
+      _field(_mNotes, 'Service notes (optional)', maxLines: 3, onChanged: (v) => _mils.notes = v),
       _summaryTile('Bill in words', _mils.amountInWords),
     ];
   }
@@ -660,7 +824,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       child: ListTile(
         dense: true,
         contentPadding: const EdgeInsets.symmetric(horizontal: 12, vertical: 2),
-        title: Text(label, style: const TextStyle(fontSize: 11, color: Mtek.gray500)),
+        title: Text(label, style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
         subtitle: Text(fmt.fmtDate(value), style: const TextStyle(fontWeight: FontWeight.w700)),
         trailing: const Icon(Icons.calendar_month_outlined, size: 18),
         onTap: () async {
@@ -700,7 +864,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       ]),
       _field(_wbName, "Buyer's name *", onChanged: (v) => _waybill.name = v),
       _field(_wbAddr, 'Address', onChanged: (v) => _waybill.address = v),
-      _field(_wbPhone, 'Phone no. or Email (to send the PDF) *', keyboard: TextInputType.phone, onChanged: (v) => _waybill.phone = v),
+      _field(_wbPhone, 'Phone with country code (or use Email below)', keyboard: TextInputType.phone, onChanged: (v) => _waybill.phone = v),
       _field(_wbEmail, 'Email (optional if phone given)', keyboard: TextInputType.emailAddress, onChanged: (v) => _waybill.customerEmail = v),
       const SizedBox(height: 6),
       const SectionTitle('Items — products / tech. spec / brand / qty'),
@@ -711,10 +875,31 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           child: Padding(
             padding: const EdgeInsets.all(10),
             child: Column(children: [
-              TextField(
-                decoration: const InputDecoration(labelText: 'Product *'),
-                controller: TextEditingController(text: _waybill.rows[i].product),
-                onChanged: (v) => _waybill.rows[i].product = v,
+              Autocomplete<Product>(
+                initialValue: TextEditingValue(text: _waybill.rows[i].product),
+                displayStringForOption: (p) => p.name,
+                optionsBuilder: (value) {
+                  final q = value.text.trim().toLowerCase();
+                  if (q.isEmpty) return const Iterable<Product>.empty();
+                  return AppStore.instance.products.where((p) =>
+                    p.name.toLowerCase().contains(q) || p.id.toLowerCase().contains(q));
+                },
+                onSelected: (p) => setState(() {
+                  _waybill.rows[i].product = p.name;
+                  if (_waybill.rows[i].techSpec.trim().isEmpty) {
+                    final specs = <String>[
+                      if (p.length != null) 'L ${p.length} ${p.lengthUnit}',
+                      if (p.width != null) 'W ${p.width} ${p.widthUnit}',
+                      if (p.size != null) 'Size ${p.size} ${p.sizeUnit}',
+                    ];
+                    _waybill.rows[i].techSpec = specs.join(' · ');
+                  }
+                }),
+                fieldViewBuilder: (_, controller, focus, submit) => TextField(
+                  controller: controller, focusNode: focus,
+                  decoration: const InputDecoration(labelText: 'Product *', hintText: 'Type to select existing stock'),
+                  onChanged: (v) => _waybill.rows[i].product = v,
+                ),
               ),
               Row(children: [
                 Expanded(child: TextField(
@@ -758,7 +943,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       Row(children: [
         Expanded(child: _field(_wbDriver, "Driver's name", onChanged: (v) => _waybill.driverName = v)),
         const SizedBox(width: 8),
-        Expanded(child: _field(_wbDriverPhone, 'Driver phone', keyboard: TextInputType.phone, onChanged: (v) => _waybill.driverPhone = v)),
+        Expanded(child: _field(_wbDriverPhone, 'Driver phone with country code', keyboard: TextInputType.phone, onChanged: (v) => _waybill.driverPhone = v)),
       ]),
       Row(children: [
         Expanded(child: _field(_wbVehicle, "Vehicle's brand", onChanged: (v) => _waybill.vehicleBrand = v)),
@@ -770,7 +955,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       Row(children: [
         Expanded(child: _field(_wbReceiver, "Receiver's name", onChanged: (v) => _waybill.receiverName = v)),
         const SizedBox(width: 8),
-        Expanded(child: _field(_wbReceiverPhone, 'Receiver phone', keyboard: TextInputType.phone, onChanged: (v) => _waybill.receiverPhone = v)),
+        Expanded(child: _field(_wbReceiverPhone, 'Receiver phone with country code', keyboard: TextInputType.phone, onChanged: (v) => _waybill.receiverPhone = v)),
       ]),
       _sigTile("Receiver's signature (signs at hand-over)"),
     ];
@@ -790,7 +975,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       _field(_dnName, "Customer's name *", onChanged: (v) => _deliveryNote.customerName = v),
       _field(_dnInst, 'Institution', onChanged: (v) => _deliveryNote.institution = v),
       _field(_dnAddr, 'Address', onChanged: (v) => _deliveryNote.address = v),
-      _field(_dnPhone, 'Phone no. or Email (to send the PDF) *', keyboard: TextInputType.phone, onChanged: (v) => _deliveryNote.phone = v),
+      _field(_dnPhone, 'Phone with country code (or use Email below)', keyboard: TextInputType.phone, onChanged: (v) => _deliveryNote.phone = v),
       _field(_dnEmail, 'Email (optional if phone given)', keyboard: TextInputType.emailAddress, onChanged: (v) => _deliveryNote.customerEmail = v),
       const SizedBox(height: 6),
       const SectionTitle('Shipping address'),
@@ -799,7 +984,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       Row(children: [
         Expanded(child: _field(_dnReceiver, 'Receiver', onChanged: (v) => _deliveryNote.receiver = v)),
         const SizedBox(width: 8),
-        Expanded(child: _field(_dnReceiverNo, "Receiver's no.", keyboard: TextInputType.phone, onChanged: (v) => _deliveryNote.receiverNo = v)),
+        Expanded(child: _field(_dnReceiverNo, "Receiver phone with country code", keyboard: TextInputType.phone, onChanged: (v) => _deliveryNote.receiverNo = v)),
       ]),
       const SizedBox(height: 6),
       const SectionTitle('Delivery details'),
@@ -993,10 +1178,12 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     // Autofill/IME may have filled fields without firing onChanged — make
     // the models reflect what's on screen before any validation runs.
     _syncControllersToModel();
-    String? contactError(String phone, String email) =>
-        (phone.trim().isEmpty && email.trim().isEmpty)
-            ? 'Add the customer\u2019s phone or email \u2014 the PDF is sent to them.'
-            : null;
+    String? contactError(String phone, String email) {
+      if (phone.trim().isEmpty && email.trim().isEmpty) {
+        return 'Add the customer\u2019s phone with country code or an email.';
+      }
+      return phone.trim().isEmpty ? null : internationalPhoneError(phone);
+    }
     final err = switch (_type) {
       DocType.receipt => _receipt.valid
           ? contactError(_receipt.phone, _receipt.customerEmail)
@@ -1015,11 +1202,13 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
           : "Customer's name and at least one item description are required.",
     };
     setState(() => _errors[_type] = err);
-    if (err != null) return;
+    if (err != null || _generating || _signedPdfs.containsKey(_type)) return;
+    setState(() => _generating = true);
 
     final signer = await confirmSignature(context);
     if (signer == null || !mounted) {
       if (mounted) {
+        setState(() => _generating = false);
         ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Not signed — document NOT issued.')));
       }
@@ -1027,7 +1216,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     }
 
     // serial assignment — SERVER-assigned when the backend is configured
-    // (atomic RPC; passcode re-verified against bcrypt server-side). Local
+    // (atomic RPC with server-issued serials). Local
     // counter keeps offline development usable.
     final typeKey = switch (_type) {
       DocType.receipt => 'receipt',
@@ -1063,8 +1252,9 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
         type: typeKey,
         customer: customer,
         total: docTotal,
-        passcode: AuthStore.instance.lastVerifiedPasscode ?? '',
         contact: contact,
+        issueKey: _issueKeys.putIfAbsent(_type, () =>
+          '${AuthStore.instance.remoteSignInUid}:${_type.name}:${DateTime.now().microsecondsSinceEpoch}'),
       );
     } catch (e) {
       // Full detail goes to the console only — never onto a production
@@ -1072,6 +1262,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       // anything unexpected collapses to a single friendly line.
       debugPrint('Document generation failed: $e');
       if (!mounted) return;
+      setState(() => _generating = false);
       final msg = e is Exception ? e.toString().replaceFirst('Exception: ', '') : '';
       ScaffoldMessenger.of(context).showSnackBar(SnackBar(
         backgroundColor: Mtek.danger,
@@ -1100,11 +1291,40 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       type: typeKey,
       serial: serial,
       customer: customer,
+      customerContact: contact,
       total: docTotal,
       signedBy: signer.name,
       verifyHash: hash,
       serverIssued: Env.apiConfigured,
     );
+
+    if (_type == DocType.receipt) {
+      final method = switch (_receipt.method.toLowerCase()) {
+        'transfer' => PaymentMethod.transfer,
+        'pos' => PaymentMethod.pos,
+        _ => PaymentMethod.cash,
+      };
+      await AppStore.instance.recordGeneratedReceipt(
+        serial: serial,
+        date: _receipt.date,
+        customer: Customer(
+          id: 'receipt-$serial',
+          name: _receipt.name,
+          isCorporate: false,
+          phone: _receipt.phone,
+          email: _receipt.customerEmail,
+          address: _receipt.address,
+        ),
+        amount: _receipt.amount.round(),
+        method: method,
+        purpose: _receipt.beingPaymentFor,
+        signedBy: signer.name,
+        customerSignature: _receipt.customerSignature,
+      );
+      _receiptIssued = true;
+      _draftTimer?.cancel();
+      await localWrite(_receiptDraftKey, '');
+    }
 
     if (_type == DocType.mils) {
       // A completed MILS sheet IS a maintenance job — feeds the MILS
@@ -1154,6 +1374,11 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
       );
 
       if (!mounted) return;
+      final signedPdf = (bytes: bytes, filename: filename, label: docLabel,
+        serial: serial, signer: signer.name);
+      _signedPdfs[_type] = signedPdf;
+      await _saveSignedPdf(_type, signedPdf);
+      setState(() => _generating = false);
       // The PDF is built — offer BOTH an explicit Share button (share sheet:
       // WhatsApp / Gmail / Drive…) and a Download button (saves the file),
       // instead of auto-opening the share sheet.
@@ -1167,6 +1392,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
     } catch (e) {
       debugPrint('Document PDF build/export failed: $e');
       if (!mounted) return;
+      setState(() => _generating = false);
       ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
         backgroundColor: Mtek.danger,
         duration: Duration(seconds: 6),
@@ -1179,13 +1405,17 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
   /// Bottom sheet shown once a document PDF is built — the document was
   /// already recorded; this lets the user pick Share (share sheet) or
   /// Download (save the file) with one tap each.
-  void _showPdfReady({
+  Future<void> _showPdfReady({
     required Uint8List bytes,
     required String filename,
     required String docLabel,
     required int serial,
     required String signerName,
-  }) {
+  }) async {
+    if (!mounted) return;
+    // Never make the user wait for cloud archiving before showing the ready
+    // actions. On a slow/offline Android connection that looked as if the
+    // Generate button did nothing, even though the PDF had already finished.
     showModalBottomSheet<void>(
       context: context,
       showDragHandle: true,
@@ -1216,7 +1446,7 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
                             style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 16)),
                         const SizedBox(height: 2),
                         Text('No: $serial · signed by $signerName',
-                            style: const TextStyle(color: Mtek.gray500, fontSize: 12.5)),
+                            style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12.5)),
                       ],
                     ),
                   ),
@@ -1245,7 +1475,106 @@ class _GeneratorScreenState extends State<GeneratorScreen> {
         ),
       ),
     );
+    unawaited(() async {
+      try {
+        final cloudSaved = await archivePdfToCloud(bytes: bytes, filename: filename,
+          description: '$docLabel No. $serial · signed by $signerName');
+        if (!cloudSaved && mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+            backgroundColor: Mtek.danger,
+            content: Text('PDF created, but cloud saving failed. You can still download or share it.')));
+        }
+      } catch (error) {
+        debugPrint('Background document archive failed: $error');
+      }
+    }());
   }
+
+  Future<void> _accountDetailsPdf() async {
+    setState(() => _generating = true);
+    try {
+      await MtekPdfFonts.load();
+      final logoData = await rootBundle.load('assets/branding/logo.png');
+      final logo = pw.MemoryImage(logoData.buffer.asUint8List());
+      const accountName = 'M-Tek Fire & Safety Ltd';
+      const accountNumber = '0094862176';
+      const banker = 'Union Bank Plc';
+      const qrContent = 'M-Tek Fire & Safety Ltd | Union Bank Plc | Account Number: 0094862176';
+      final pdf = pw.Document();
+      pdf.addPage(pw.Page(
+        pageFormat: PdfPageFormat.a4,
+        margin: const pw.EdgeInsets.all(36),
+        theme: pw.ThemeData.withFont(base: MtekPdfFonts.base, bold: MtekPdfFonts.bold),
+        build: (_) => pw.Column(crossAxisAlignment: pw.CrossAxisAlignment.stretch, children: [
+          corporateHeader(logo),
+          pw.SizedBox(height: 34),
+          pw.Text('OFFICIAL BANK ACCOUNT DETAILS', textAlign: pw.TextAlign.center,
+            style: pw.TextStyle(fontSize: 19, fontWeight: pw.FontWeight.bold, color: PdfColors.red900)),
+          pw.SizedBox(height: 8),
+          pw.Text('Use the details below when making payments to M-Tek Fire & Safety Ltd.',
+            textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 10, color: PdfColors.grey700)),
+          pw.SizedBox(height: 28),
+          pw.Container(
+            padding: const pw.EdgeInsets.all(22),
+            decoration: pw.BoxDecoration(
+              color: PdfColors.grey100,
+              border: pw.Border.all(color: PdfColors.blueGrey700, width: .8),
+              borderRadius: const pw.BorderRadius.all(pw.Radius.circular(8))),
+            child: pw.Column(children: [
+              _bankPdfRow('ACCOUNT NAME', accountName),
+              pw.Divider(color: PdfColors.grey400),
+              _bankPdfRow('ACCOUNT NUMBER', accountNumber, important: true),
+              pw.Divider(color: PdfColors.grey400),
+              _bankPdfRow('BANKER', banker),
+            ]),
+          ),
+          pw.SizedBox(height: 26),
+          pw.Center(child: pw.BarcodeWidget(barcode: pw.Barcode.qrCode(), data: qrContent, width: 105, height: 105)),
+          pw.SizedBox(height: 7),
+          pw.Text('Scan to view the account details', textAlign: pw.TextAlign.center,
+            style: const pw.TextStyle(fontSize: 8, color: PdfColors.grey600)),
+          pw.Spacer(),
+          pw.Container(padding: const pw.EdgeInsets.all(10), color: PdfColors.amber50,
+            child: pw.Text('Payment safety: confirm any requested change of bank details through an official M-Tek contact before transferring funds.',
+              textAlign: pw.TextAlign.center, style: const pw.TextStyle(fontSize: 8.5, color: PdfColors.brown900))),
+        ]),
+      ));
+      final bytes = await pdf.save();
+      const filename = 'M-Tek-Official-Bank-Account-Details.pdf';
+      archivePdfInBackground(bytes: bytes, filename: filename,
+        description: 'Official Union Bank account details · Account 0094862176');
+      if (!mounted) return;
+      final action = await showDialog<String>(context: context, builder: (dialogContext) => AlertDialog(
+        title: const Text('Bank account details PDF'),
+        content: const Text('The PDF is ready. Cloud backup continues in the background.'),
+        actions: [
+          TextButton(onPressed: () => Navigator.pop(dialogContext), child: const Text('Close')),
+          TextButton(onPressed: () => Navigator.pop(dialogContext, 'download'), child: const Text('Download')),
+          FilledButton(onPressed: () => Navigator.pop(dialogContext, 'share'), child: const Text('Share')),
+        ],
+      ));
+      if (action == 'download') await _downloadPdf(bytes, filename);
+      if (action == 'share') await _sharePdf(bytes, filename);
+    } catch (error) {
+      debugPrint('Account details PDF failed: $error');
+      if (mounted) ScaffoldMessenger.of(context).showSnackBar(const SnackBar(
+        backgroundColor: Mtek.danger, content: Text('Could not create the account details PDF. Please try again.')));
+    } finally {
+      if (mounted) setState(() => _generating = false);
+    }
+  }
+
+  pw.Widget _bankPdfRow(String label, String value, {bool important = false}) => pw.Padding(
+    padding: const pw.EdgeInsets.symmetric(vertical: 12),
+    child: pw.Row(children: [
+      pw.SizedBox(width: 125, child: pw.Text(label,
+        style: pw.TextStyle(fontSize: 9, fontWeight: pw.FontWeight.bold, color: PdfColors.blueGrey700))),
+      pw.Expanded(child: pw.Text(value,
+        style: pw.TextStyle(fontSize: important ? 19 : 13,
+          letterSpacing: important ? 1.4 : 0,
+          fontWeight: pw.FontWeight.bold, color: important ? PdfColors.red900 : PdfColors.black))),
+    ]),
+  );
 
   Future<void> _sharePdf(Uint8List bytes, String filename) async {
     if (!mounted) return;

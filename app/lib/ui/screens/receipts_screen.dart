@@ -66,7 +66,7 @@ class ReceiptsScreen extends StatelessWidget {
                   ? const EmptyHint('No receipts yet — complete a sale first')
                   : ListView.separated(
                       itemCount: receipts.length + 1,
-                      separatorBuilder: (_, __) => const Divider(height: 1, color: Mtek.gray100),
+                      separatorBuilder: (_, __) => const Divider(height: 1),
                       itemBuilder: (context, i) {
                         if (i == receipts.length) return const LoadOlderTile('receipts');
                         final r = receipts[i];
@@ -87,7 +87,7 @@ class ReceiptsScreen extends StatelessWidget {
                               IconButton(
                                 tooltip: 'Preview PDF',
                                 icon: const Icon(Icons.picture_as_pdf_outlined, color: Mtek.brand600),
-                                onPressed: () => _preview(context, r),
+                                onPressed: () => previewReceipt(context, r),
                               ),
                             ],
                           ),
@@ -101,44 +101,73 @@ class ReceiptsScreen extends StatelessWidget {
     );
   }
 
-  void _preview(BuildContext context, Receipt r) {
+  void previewReceipt(BuildContext context, Receipt r) {
     showDialog<void>(
       context: context,
       builder: (context) => Dialog(
+        insetPadding: const EdgeInsets.symmetric(horizontal: 16, vertical: 24),
         child: Container(
-          constraints: const BoxConstraints(maxWidth: 420),
-          padding: const EdgeInsets.all(28),
-          child: Column(
+          width: 460,
+          constraints: BoxConstraints(
+            maxWidth: 460,
+            maxHeight: MediaQuery.sizeOf(context).height - 48,
+          ),
+          padding: EdgeInsets.all(MediaQuery.sizeOf(context).width < 420 ? 18 : 28),
+          child: SingleChildScrollView(
+            child: Column(
             mainAxisSize: MainAxisSize.min,
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Row(
                 children: [
                   Container(
-                    width: 44,
-                    height: 44,
-                    decoration: BoxDecoration(color: Mtek.brand600, borderRadius: BorderRadius.circular(10)),
-                    child: const Icon(Icons.local_fire_department, color: Colors.white),
+                    width: 52,
+                    height: 52,
+                    padding: const EdgeInsets.all(4),
+                    decoration: BoxDecoration(
+                      color: Colors.white,
+                      border: Border.all(color: Mtek.gray100),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                    child: Image.asset(
+                      'assets/branding/logo.png',
+                      fit: BoxFit.contain,
+                      errorBuilder: (_, __, ___) => const Icon(
+                        Icons.business_outlined,
+                        color: Mtek.brand600,
+                      ),
+                    ),
                   ),
                   const SizedBox(width: 12),
-                  const Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Text('M-TEK FIRE & SAFETY LTD', style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
-                      Text('Kaduna, Nigeria · RC 1082534', style: TextStyle(fontSize: 11, color: Mtek.gray500)),
-                    ],
+                  Expanded(
+                    child: Column(
+                      crossAxisAlignment: CrossAxisAlignment.start,
+                      children: [
+                        Text('M-TEK FIRE & SAFETY LTD', maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontWeight: FontWeight.w700, fontSize: 14)),
+                        Text('Kaduna, Nigeria · RC 1082534', maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
+                      ],
+                    ),
                   ),
                 ],
               ),
               const Divider(height: 28),
               const Text('OFFICIAL RECEIPT', style: TextStyle(letterSpacing: 2, fontSize: 12, fontWeight: FontWeight.w700, color: Mtek.brand600)),
               const SizedBox(height: 4),
-              Text(r.number, style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20)),
+              FittedBox(
+                fit: BoxFit.scaleDown,
+                alignment: Alignment.centerLeft,
+                child: Text(_displayReceiptNumber(r.number),
+                    style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 20)),
+              ),
               const SizedBox(height: 16),
-              _row('Received from', r.customer.name),
-              _row('Date', fmt.fmtDate(r.date)),
-              _row('Being payment for', r.forDoc),
-              _row('Method', MethodIcon.label(r.method)),
+              _row(context, 'Received from', r.customer.name),
+              _row(context, 'Date', fmt.fmtDate(r.date)),
+              _row(context, 'Being payment for', r.forDoc),
+              _row(context, 'Method', MethodIcon.label(r.method)),
               const SizedBox(height: 12),
               Container(
                 width: double.infinity,
@@ -169,36 +198,30 @@ class ReceiptsScreen extends StatelessWidget {
               ],
               const SizedBox(height: 12),
               Text('Issued by: ${r.issuedBy} — thank you for your business.',
-                  style: const TextStyle(fontSize: 11, color: Mtek.gray500)),
+                  style: TextStyle(fontSize: 11, color: Theme.of(context).colorScheme.onSurfaceVariant)),
               const SizedBox(height: 18),
-              Row(
-                children: [
-                  Expanded(
-                    child: OutlinedButton.icon(
+              LayoutBuilder(builder: (context, box) {
+                final narrow = box.maxWidth < 390;
+                final width = narrow ? box.maxWidth : (box.maxWidth - 10) / 2;
+                return Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: [
+                    SizedBox(width: width, child: OutlinedButton.icon(
                       onPressed: () => _sendReceipt(context, r),
-                      icon: const Icon(Icons.chat_outlined, size: 18),
-                      label: const Text('WhatsApp'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: OutlinedButton.icon(
-                      onPressed: () => _sendReceipt(context, r),
-                      icon: const Icon(Icons.mail_outline, size: 18),
-                      label: const Text('Email'),
-                    ),
-                  ),
-                  const SizedBox(width: 10),
-                  Expanded(
-                    child: FilledButton.icon(
+                      icon: const Icon(Icons.share_outlined, size: 18),
+                      label: const Text('Share PDF'),
+                    )),
+                    SizedBox(width: width, child: FilledButton.icon(
                       onPressed: () => _printReceipt(context, r),
                       icon: const Icon(Icons.print_outlined, size: 18),
                       label: const Text('Print'),
-                    ),
-                  ),
-                ],
-              ),
+                    )),
+                  ],
+                );
+              }),
             ],
+            ),
           ),
         ),
       ),
@@ -233,6 +256,9 @@ class ReceiptsScreen extends StatelessWidget {
     final messenger = ScaffoldMessenger.of(context);
     try {
       final bytes = await _receiptBytes(context, r);
+      archivePdfInBackground(bytes: bytes,
+        filename: '${r.number.toLowerCase().replaceAll('_', '-')}.pdf',
+        description: 'Receipt ${r.number} · ${r.customer.name}');
       await Printing.layoutPdf(onLayout: (_) async => bytes);
     } catch (e) {
       debugPrint('Receipt PDF print failed: $e');
@@ -269,11 +295,18 @@ class ReceiptsScreen extends StatelessWidget {
     );
   }
 
-  Widget _row(String k, String v) => Padding(
+  String _displayReceiptNumber(String number) {
+    final digits = number.replaceAll(RegExp(r'\D'), '');
+    if (digits.isEmpty) return number;
+    final serial = int.tryParse(digits) ?? 0;
+    return 'MTK-REC-${serial.toString().padLeft(9, '0')}';
+  }
+
+  Widget _row(BuildContext context, String k, String v) => Padding(
         padding: const EdgeInsets.only(bottom: 8),
         child: Row(
           children: [
-            SizedBox(width: 140, child: Text(k, style: const TextStyle(color: Mtek.gray500, fontSize: 12))),
+            SizedBox(width: 140, child: Text(k, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12))),
             Expanded(child: Text(v, style: const TextStyle(fontWeight: FontWeight.w600, fontSize: 13))),
           ],
         ),

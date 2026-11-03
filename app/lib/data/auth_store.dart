@@ -3,45 +3,43 @@ import 'dart:convert';
 
 import 'package:flutter/foundation.dart';
 
+import '../core/biometric_service.dart';
 import 'api_client.dart';
 import 'env.dart';
 import 'local_store.dart';
 import 'rest_client.dart';
 import 'store.dart';
 
-/// Staff accounts with TWO separate secrets:
-///  • account password  → signs in
-///  • signature passcode → authorises/signs documents (SPEC §6.1)
-///
 /// M1 demo hashing (fnv1a) — replaced in M3 by Supabase Auth + salted
-/// hashes (staff.signature_passcode_hash) + signature images in Storage.
 class StaffUser {
   final String name;
   final String email;
   String role; // 'ceo' | 'admin' | 'sales'
   final String passwordHash;
-  final String signaturePasscodeHash;
   final String? signaturePng; // base64 data-URL of the drawn signature
+  final String? passportPhoto; // compulsory for new accounts
   StaffUser({
     required this.name,
     required this.email,
     required this.role,
     required this.passwordHash,
-    required this.signaturePasscodeHash,
     this.signaturePng,
+    this.passportPhoto,
   });
 
   Map<String, dynamic> toJson() => {
         'name': name, 'email': email, 'role': role,
         'passwordHash': passwordHash,
-        'signaturePasscodeHash': signaturePasscodeHash,
         'signaturePng': signaturePng,
+        'passportPhoto': passportPhoto,
       };
   static StaffUser fromJson(Map<String, dynamic> j) => StaffUser(
-        name: j['name'], email: j['email'], role: j['role'],
-        passwordHash: j['passwordHash'],
-        signaturePasscodeHash: j['signaturePasscodeHash'],
-        signaturePng: j['signaturePng'],
+        name: '${j['name'] ?? ''}'.trim(),
+        email: '${j['email'] ?? ''}'.trim().toLowerCase(),
+        role: '${j['role'] ?? 'sales'}',
+        passwordHash: '${j['passwordHash'] ?? ''}',
+        signaturePng: j['signaturePng'] as String?,
+        passportPhoto: j['passportPhoto'] as String?,
       );
 }
 
@@ -85,6 +83,46 @@ class AuthStore extends ChangeNotifier {
   // Every account that has ever signed in / signed up on this device is kept
   // here (password hash only), so sign-in keeps working with no server.
   bool _usersLoaded = false;
+
+  String _emailKey(String email) => email.trim().toLowerCase();
+
+  /// Rebuilds the local directory using canonical email keys. Later records
+  /// win because they carry the freshest server role/name, while non-empty
+  /// local credential/signature fields are retained. The CEO email is always
+  /// represented by exactly one locked CEO row.
+  void _dedupeUsers() {
+    final byEmail = <String, StaffUser>{};
+    for (final candidate in users) {
+      final email = _emailKey(candidate.email);
+      if (email.isEmpty || !email.contains('@')) continue;
+      final previous = byEmail[email];
+      final role = email == ceoEmail ? 'ceo' : candidate.role;
+      byEmail[email] = StaffUser(
+        name: candidate.name.isNotEmpty
+            ? candidate.name
+            : (previous?.name.isNotEmpty == true ? previous!.name : email.split('@').first),
+        email: email,
+        role: role,
+        passwordHash: candidate.passwordHash.isNotEmpty
+            ? candidate.passwordHash
+            : previous?.passwordHash ?? '',
+        signaturePng: candidate.signaturePng ?? previous?.signaturePng,
+      );
+    }
+    users
+      ..clear()
+      ..addAll(byEmail.values);
+    if (current != null) current = byEmail[_emailKey(current!.email)];
+  }
+
+  StaffUser _upsertUser(StaffUser user) {
+    final key = _emailKey(user.email);
+    users.removeWhere((existing) => _emailKey(existing.email) == key);
+    users.add(user);
+    _dedupeUsers();
+    return users.singleWhere((existing) => _emailKey(existing.email) == key);
+  }
+
   Future<void> loadUsers() async {
     if (_usersLoaded) return;
     _usersLoaded = true;
@@ -94,19 +132,24 @@ class AuthStore extends ChangeNotifier {
       final list = jsonDecode(raw);
       if (list is List) {
         for (final e in list) {
-          if (e is Map) {
-            final u = StaffUser.fromJson(e.cast<String, dynamic>());
-            users.removeWhere((x) => x.email == u.email);
-            users.add(u);
-          }
+          if (e is Map) users.add(StaffUser.fromJson(e.cast<String, dynamic>()));
         }
+        final before = users.length;
+        _dedupeUsers();
+        // Repair already-corrupted caches immediately; this turns hundreds
+        // of historical CEO copies into one canonical record on first boot.
+        if (users.length != before) await _persistUsers();
       }
-    } catch (_) {/* corrupt cache — start clean */}
+    } catch (_) {
+      users.clear(); // corrupt cache — start clean
+    }
   }
 
   Future<void> persistUsers() => _persistUsers();
-  Future<void> _persistUsers() =>
-      localWrite('users', jsonEncode(users.map((u) => u.toJson()).toList()));
+  Future<void> _persistUsers() async {
+    _dedupeUsers();
+    await localWrite('users', jsonEncode(users.map((u) => u.toJson()).toList()));
+  }
 
   String? signIn(String email, String password) {
     if (users.isEmpty) {
@@ -123,7 +166,6 @@ class AuthStore extends ChangeNotifier {
     return null;
   }
 
-  /// Creates the account. Enforces password ≠ signature passcode.
   /// OFFLINE-ONLY fallback (no backend configured in this build) — kept so
   /// the app is still usable in a dev/demo checkout with no Supabase set up.
   /// The real, server-backed path is [remoteSignUp] below.
@@ -131,20 +173,15 @@ class AuthStore extends ChangeNotifier {
     required String name,
     required String email,
     required String password,
-    required String signaturePasscode,
     required String role,
     String? signaturePng,
+    String? passportPhoto,
   }) {
     final mail = email.trim().toLowerCase();
     if (name.trim().isEmpty) return 'Enter your full name';
+    if (passportPhoto == null || passportPhoto.isEmpty) return 'A passport photograph is required';
     if (!mail.contains('@')) return 'Enter a valid email';
     if (password.length < 6) return 'Password must be at least 6 characters';
-    if (signaturePasscode.length < 4) {
-      return 'Signature passcode must be at least 4 characters';
-    }
-    if (signaturePasscode == password) {
-      return 'Signature passcode must be different from your password';
-    }
     if (mail == ceoEmail) return 'The CEO account is pre-provisioned — sign in directly';
     if (users.any((u) => u.email == mail)) return 'An account with that email already exists';
     users.add(StaffUser(
@@ -152,8 +189,8 @@ class AuthStore extends ChangeNotifier {
       email: mail,
       role: role == 'ceo' ? 'admin' : role,
       passwordHash: demoHash(password),
-      signaturePasscodeHash: demoHash(signaturePasscode),
       signaturePng: signaturePng,
+      passportPhoto: passportPhoto,
     ));
     current = users.last;
     notifyListeners();
@@ -176,8 +213,8 @@ class AuthStore extends ChangeNotifier {
     required String email,
     required String phone,
     required String password,
-    required String signaturePasscode,
     required String recoveryString,
+    required String passportPhoto,
   }) async {
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) {
@@ -189,8 +226,8 @@ class AuthStore extends ChangeNotifier {
       'email': mail,
       'phone': phone.trim(),
       'password': password,
-      'signature_passcode': signaturePasscode,
       'recovery_string': recoveryString,
+      'passport_photo': passportPhoto,
     });
     final j = res?.json;
     final serverOk = res != null && res.ok && j is Map && j['access_token'] is String && j['user'] is Map;
@@ -204,27 +241,17 @@ class AuthStore extends ChangeNotifier {
       await AppStore.instance.reloadRemote();
       return null;
     }
-    // OFFLINE-FIRST: server unreachable / server-side failure → create the
-    // account ON THIS DEVICE so work can continue. It syncs nothing; the
-    // credentials live in the local directory (persisted in [users]).
-    final localErr = signUp(
-      name: name, email: mail, password: password,
-      signaturePasscode: signaturePasscode, role: 'sales',
-    );
-    if (localErr != null) return localErr;
-    await _persistUsers();
-    return null;
+    // An account that exists on only one device cannot sync and must never
+    // be presented as a successful company account.
+    return 'Cloud account creation is unavailable — no account was created. Check your connection and try again.';
   }
 
   /// No-email, no-OTP password reset: the user proves ownership with the
   /// recovery phrase they set at sign-up (owner directive 2026-09-01).
-  /// Pass [newSignaturePasscode] to also rotate the signature passcode in
-  /// the same recovery flow (Settings → Account → Recovery).
   Future<String?> resetPasswordWithRecovery({
     required String email,
     required String recoveryString,
     required String newPassword,
-    String? newSignaturePasscode,
   }) async {
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) {
@@ -234,8 +261,6 @@ class AuthStore extends ChangeNotifier {
       'email': email.trim().toLowerCase(),
       'recovery_string': recoveryString,
       'new_password': newPassword,
-      if (newSignaturePasscode != null && newSignaturePasscode.isNotEmpty)
-        'new_signature_passcode': newSignaturePasscode,
     });
     if (res == null) return 'Network unreachable — check your connection';
     if (!res.ok) {
@@ -245,13 +270,11 @@ class AuthStore extends ChangeNotifier {
     return null;
   }
 
-  /// Rotates the recovery phrase. Requires BOTH the account password and the
-  /// signature passcode together — either alone is rejected server-side
+  /// Rotates the recovery phrase after verifying the account password
   /// (Settings → Account → Recovery).
   Future<String?> resetRecovery({
     required String email,
     required String password,
-    required String signaturePasscode,
     required String newRecoveryString,
   }) async {
     final api = AppStore.instance.api;
@@ -261,7 +284,6 @@ class AuthStore extends ChangeNotifier {
     final res = await api.postPublic('/api/auth/reset-recovery', {
       'email': email.trim().toLowerCase(),
       'password': password,
-      'signature_passcode': signaturePasscode,
       'new_recovery_string': newRecoveryString,
     });
     if (res == null) return 'Network unreachable — check your connection';
@@ -294,68 +316,6 @@ class AuthStore extends ChangeNotifier {
     return null;
   }
 
-  /// Changes the signature passcode while signed in (Settings → Account).
-  /// Requires the current passcode. Clears the in-RAM last-verified passcode
-  /// so the next document sign forces a fresh bind against the new hash.
-  Future<String?> changePasscode({
-    required String currentPasscode,
-    required String newPasscode,
-  }) async {
-    final api = AppStore.instance.api;
-    if (!Env.authApiConfigured || api == null || accessToken == null) {
-      return 'You must be signed in to change your signature passcode.';
-    }
-    final res = await api.post('/api/auth/change-passcode', {
-      'current_passcode': currentPasscode,
-      'new_passcode': newPasscode,
-    });
-    if (res == null) return 'Network unreachable — check your connection';
-    if (!res.ok) {
-      final msg = (res.json is Map ? (res.json as Map)['error'] : null);
-      return msg is String ? msg : 'Could not change the signature passcode';
-    }
-    lastVerifiedPasscode = null;
-    return null;
-  }
-
-  /// Verifies the Signature Passcode when issuing a document (local/offline).
-  bool verifySignature(String passcode) {
-    final user = current;
-    if (user == null) return false;
-    return user.signaturePasscodeHash == demoHash(passcode);
-  }
-
-  /// The passcode last verified OK (kept in RAM only) — passed to the data
-  /// API which re-verifies it against the stored hash in MongoDB.
-  String? lastVerifiedPasscode;
-  /// True when the last verification BOUND a new passcode (staff account
-  /// created while the gate was off) — the dialog tells the user to keep it.
-  bool lastSignatureBound = false;
-
-  /// Real backend path: verify against the stored hash (scrypt) in
-  /// MongoDB via the data API. Falls back to the local check only when the
-  /// API is not configured or unreachable.
-  Future<bool> verifySignatureAny(String passcode) async {
-    // TEMPORARY: signature gate disabled app-wide (see signature_dialog.dart).
-    if (Env.signatureGateDisabled) {
-      lastVerifiedPasscode = passcode;
-      return true;
-    }
-    final api = AppStore.instance.api;
-    if (Env.apiConfigured && api != null && accessToken != null) {
-      final res = await api.post('/api/auth/signature', {'passcode': passcode});
-      if (res != null && res.ok) {
-        lastVerifiedPasscode = passcode;
-        lastSignatureBound = res.json is Map && (res.json as Map)['bound'] == true;
-        return true;
-      }
-      if (res != null) return false; // server actively rejected
-    }
-    final ok = verifySignature(passcode);
-    if (ok) lastVerifiedPasscode = passcode;
-    return ok;
-  }
-
   /// Real Supabase Auth sign-in. On success the RestClient carries the
   /// user's JWT so every read/write runs under RLS as that account, and
   /// the profile (name/role) comes from public.profiles.
@@ -365,15 +325,13 @@ class AuthStore extends ChangeNotifier {
     final mail = email.trim().toLowerCase();
     final res = await remote.authSignInRaw(mail, password);
     if (res == null) {
-      // Offline: accept a device-local account (created offline, or the
-      // cached identity of the last successful server sign-in).
-      final local = signIn(mail, password);
-      return local == null ? null : 'Network unreachable — check your connection';
+      // Never open a disconnected local account as though it were cloud
+      // signed-in. That hides the fact that this user's work cannot sync.
+      return 'Cloud sign-in is unavailable — check your connection and try again.';
     }
     final j = res.json;
     if (!res.ok) {
       final msg = (j is Map ? (j['error_description'] ?? j['error'] ?? j['msg']) : null);
-      if (signIn(mail, password) == null) return null; // local account matches
       return msg is String ? msg : 'Sign-in failed — please try again.';
     }
     if (j is! Map || j['access_token'] is! String || j['user'] is! Map) {
@@ -406,56 +364,52 @@ class AuthStore extends ChangeNotifier {
   Future<void> _adoptSession(Map j, {String? passwordHash}) async {
     final remote = AppStore.instance.remote;
     final api = AppStore.instance.api;
-    final accessTok = '${j['access_token'] ?? ''}';
-    final refreshTok = '${j['refresh_token'] ?? ''}';
-    if (remote != null) remote.accessToken = accessTok;
-    if (api != null) api.accessToken = accessTok;
+    final accessTok = '${j['access_token'] ?? ''}'.trim();
+    final refreshTok = '${j['refresh_token'] ?? ''}'.trim();
     final u = (j['user'] as Map?) ?? const {};
     final uid = '${u['uid'] ?? u['id'] ?? ''}';
     final mail = '${u['email'] ?? ''}'.toLowerCase();
     String role = '${u['role'] ?? 'sales'}';
     String name = '${u['name'] ?? mail.split('@').first}';
-    if (Env.apiConfigured && api != null && (u['role'] == null || u['name'] == null)) { // data route — skipped offline
-      final me = await api.get('/api/me');
-      if (me != null && me.ok && me.json is Map) {
-        final mu = (me.json as Map)['user'];
-        if (mu is Map) {
-          role = '${mu['role'] ?? role}';
-          name = '${mu['name'] ?? name}';
-        }
-      }
-    }
     // The CEO identity is LOCKED to this email across the whole system
     // (mirrors the offline signIn() lock). Without this, any 'sales' role
     // coming from the server — an old/stale deployed edge function, a
     // failed profile warm-up, a cached refresh session — would pin the boss
     // to the Sales UI for good. Owner directive 2026-09-02.
     if (mail == ceoEmail && role != 'ceo') role = 'ceo';
+    // A refresh token is single-use/rotating. Make the replacement durable
+    // before any request can observe and use its paired access token. If the
+    // process is interrupted, secure storage therefore never points at the
+    // already-consumed predecessor.
+    if (refreshTok.isNotEmpty) {
+      await BiometricService.instance.saveSession(jsonEncode({
+        'refresh_token': refreshTok,
+        'email': mail,
+        'name': name,
+        'role': role,
+      }));
+      await localWrite('session', jsonEncode({
+        'email': mail, 'name': name, 'role': role,
+      }));
+    }
+    if (remote != null) remote.accessToken = accessTok;
+    if (api != null) {
+      api.accessToken = accessTok;
+      api.refreshAccessToken = refreshSession;
+    }
     remoteSignInUid = uid;
-    final prev = users.where((x) => x.email == mail).firstOrNull;
-    users.removeWhere((x) => x.email == mail);
-    users.add(StaffUser(
+    final prev = users.where((x) => _emailKey(x.email) == mail).firstOrNull;
+    current = _upsertUser(StaffUser(
       name: name,
       email: mail,
       role: role,
       // keep the device copy of the password hash so this account can sign
       // in again with the server unreachable (offline-first)
       passwordHash: passwordHash ?? prev?.passwordHash ?? '',
-      signaturePasscodeHash: prev?.signaturePasscodeHash ?? '',
       signaturePng: prev?.signaturePng,
     ));
-    current = users.last;
     notifyListeners();
     unawaited(_persistUsers());
-    if (refreshTok.isNotEmpty) {
-      await localWrite('session', jsonEncode({
-        'access_token': accessTok,
-        'refresh_token': refreshTok,
-        'email': mail,
-        'name': name,
-        'role': role,
-      }));
-    }
   }
 
   /// Supabase auth.users id of the signed-in account. Offline-first: falls
@@ -468,6 +422,76 @@ class AuthStore extends ChangeNotifier {
   /// Current Supabase JWT for data-API calls (null when signed out/offline).
   String? get accessToken => AppStore.instance.remote?.accessToken;
 
+  /// Checks the JWT bytes without contacting the server when at least five
+  /// minutes remain. Used on app resume and by a periodic guard so a device
+  /// left open for days refreshes before background synchronization resumes.
+  Future<bool> ensureFreshSession() async {
+    final token = accessToken?.trim();
+    if (token != null && token.split('.').length == 3) {
+      try {
+        final payload = jsonDecode(utf8.decode(
+          base64Url.decode(base64Url.normalize(token.split('.')[1]))));
+        final expiry = payload is Map ? int.tryParse('${payload['exp'] ?? ''}') : null;
+        final now = DateTime.now().millisecondsSinceEpoch ~/ 1000;
+        if (expiry != null && expiry > now + 300) return true;
+      } catch (_) { /* malformed tokens are refreshed below */ }
+    }
+    return refreshSession();
+  }
+
+  Future<bool>? _refreshInFlight;
+
+  /// Exchanges the securely stored refresh token and atomically installs the
+  /// rotated access/refresh pair. All callers—including resume, timer and HTTP
+  /// 401 recovery—share this lock. Without it, two rotating-token exchanges
+  /// could use the same refresh token and invalidate the boss's session.
+  Future<bool> refreshSession() {
+    final running = _refreshInFlight;
+    if (running != null) return running;
+    final future = _performSessionRefresh();
+    _refreshInFlight = future;
+    return future.whenComplete(() => _refreshInFlight = null);
+  }
+
+  Future<bool> _performSessionRefresh() async {
+    final api = AppStore.instance.api;
+    if (!Env.authApiConfigured || api == null) return false;
+    final raw = await BiometricService.instance.session();
+    if (raw == null || raw.isEmpty) return false;
+    Map<String, dynamic> saved;
+    try {
+      saved = (jsonDecode(raw) as Map).cast<String, dynamic>();
+    } catch (_) {
+      return false;
+    }
+    final refreshToken = '${saved['refresh_token'] ?? ''}'.trim();
+    if (refreshToken.isEmpty || refreshToken.contains(RegExp(r'[\x00-\x20\x7f]'))) {
+      return false;
+    }
+    RestJsonResponse? response;
+    // Brief transport/server interruptions must not leak an expired-token
+    // error into the user's action. Retry transient failures inside the one
+    // global refresh operation; never run parallel exchanges.
+    for (var attempt = 0; attempt < 3; attempt++) {
+      response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
+      if (response != null && response.status != 429 && response.status < 500) break;
+      if (attempt < 2) await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+    }
+    if (response?.status == 401) {
+      // Never destroy the local identity from a background refresh response.
+      // A temporary deployment mismatch, proxy response, or token-rotation
+      // race must not throw a signed-in user back to the login screen. Keep
+      // the secure refresh credential and retry on the next request/resume.
+      return false;
+    }
+    if (response == null || !response.ok || response.json is! Map) return false;
+    final body = response.json as Map;
+    final access = '${body['access_token'] ?? ''}'.trim();
+    if (access.split('.').length != 3 || access.contains(RegExp(r'[\x00-\x20\x7f]'))) return false;
+    await _adoptSession(body);
+    return true;
+  }
+
   /// Called once at boot (before the login screen would otherwise show):
   /// reads the refresh token saved by [_adoptSession] and silently exchanges
   /// it for a fresh access token, so closing/reopening the app keeps the
@@ -477,7 +501,13 @@ class AuthStore extends ChangeNotifier {
     await loadUsers();
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) return;
-    final raw = await localRead('session');
+    api.refreshAccessToken = refreshSession;
+    // New builds use the Android Keystore / Windows credential vault. Fall
+    // back once to the legacy JSON cache so upgrades preserve the session,
+    // then migrate it into secure storage and scrub its tokens below.
+    var raw = await BiometricService.instance.session();
+    final legacyRaw = await localRead('session');
+    raw ??= legacyRaw;
     if (raw == null || raw.isEmpty) return;
     Map<String, dynamic> saved;
     try {
@@ -487,41 +517,22 @@ class AuthStore extends ChangeNotifier {
     }
     final refreshTok = '${saved['refresh_token'] ?? ''}';
     if (refreshTok.isEmpty) return;
-    final res = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshTok});
-    if (res == null) {
-      // Offline at boot — sign back into the CACHED identity so the user
-      // still lands in the app (working off the local data cache, same as
-      // the rest of the app's offline-first design) instead of being
-      // bounced to the login screen just because there's no connection
-      // yet. A real refresh is retried the next time the app can reach it.
-      _restoreCachedIdentity(saved);
-      return;
+    if (await BiometricService.instance.session() == null) {
+      await BiometricService.instance.saveSession(jsonEncode(saved));
+      await localWrite('session', jsonEncode({
+        'email': saved['email'], 'name': saved['name'], 'role': saved['role'],
+      }));
     }
-    final body = res.json;
-    // Only a GENUINE session rejection signs the user out — a 401 whose
-    // `error` text comes from our refresh route's own "expired/revoked"
-    // mapping. Everything else is treated as a TRANSIENT failure and must
-    // NOT wipe the saved session. In particular, a stale server that lacks
-    // the public refresh route answers with `auth()`'s "Missing bearer
-    // token" (also a 401) — that is a server-version mismatch, NOT an
-    // expired session, so we keep the cached identity instead of destroying
-    // the session on disk.
-    final isAuthReject = res.status == 401 &&
-        body is Map &&
-        body['error'] is String &&
-        (body['error'] as String) != 'Missing bearer token';
-    if (isAuthReject) {
-      // refresh token genuinely expired/revoked — sign out cleanly.
-      await localWrite('session', '');
-      return;
-    }
-    if (res.ok && body is Map) {
-      await _adoptSession(body);
+    // Startup must use the exact same single-flight refresh path as resume,
+    // timers and HTTP 401 recovery. A direct exchange here previously left a
+    // rotation race during the first requests after launch.
+    if (await refreshSession()) {
       await AppStore.instance.reloadRemote();
       return;
     }
-    // Transient (5xx, non-Map body, unexpected status) — keep the session
-    // and fall back to the cached identity rather than signing the user out.
+    // Offline, rejected, malformed or temporarily unavailable: retain the
+    // cached identity and secure refresh credential. No background condition
+    // is permitted to turn into an automatic logout.
     _restoreCachedIdentity(saved);
   }
 
@@ -535,15 +546,14 @@ class AuthStore extends ChangeNotifier {
     // 'sales' role saved earlier must never show the boss the Sales UI.
     var cachedRole = '${saved['role'] ?? 'sales'}';
     if (mail == ceoEmail && cachedRole != 'ceo') cachedRole = 'ceo';
-    users.removeWhere((x) => x.email == mail);
-    users.add(StaffUser(
+    final previous = users.where((x) => _emailKey(x.email) == _emailKey(mail)).firstOrNull;
+    current = _upsertUser(StaffUser(
       name: '${saved['name'] ?? mail.split('@').first}',
-      email: mail,
+      email: _emailKey(mail),
       role: cachedRole,
-      passwordHash: '',
-      signaturePasscodeHash: '',
+      passwordHash: previous?.passwordHash ?? '',
+      signaturePng: previous?.signaturePng,
     ));
-    current = users.last;
     notifyListeners();
   }
 
@@ -553,6 +563,7 @@ class AuthStore extends ChangeNotifier {
     AppStore.instance.remote?.accessToken = null;
     AppStore.instance.api?.accessToken = null;
     unawaited(localWrite('session', ''));
+    unawaited(BiometricService.instance.clearSession());
     notifyListeners();
   }
 

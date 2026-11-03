@@ -1,12 +1,19 @@
+import 'dart:convert';
+
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 
+import '../../core/biometric_service.dart';
+import '../../core/phone.dart';
+import '../../core/preferences_controller.dart';
 import '../../core/theme.dart';
 import '../../data/auth_store.dart';
 import '../../data/env.dart';
 import '../signature_pad.dart';
+import '../widgets.dart';
 
 /// Sign-in / create-account. Account creation REQUIRES a Signature
-/// Passcode (separate from the password) + optional drawn signature.
+/// Account authentication and optional drawn signature.
 class LoginScreen extends StatefulWidget {
   const LoginScreen({super.key});
 
@@ -17,13 +24,12 @@ class LoginScreen extends StatefulWidget {
 class _LoginScreenState extends State<LoginScreen> {
   bool _signup = false;
   String? _error;
+  String? _passportPhoto;
 
   final _email = TextEditingController();
   final _password = TextEditingController();
   final _name = TextEditingController();
   final _phone = TextEditingController();
-  final _passcode = TextEditingController();
-  final _passcode2 = TextEditingController();
   final _recovery = TextEditingController();
   String _role = 'admin';
   String? _signaturePng;
@@ -37,8 +43,6 @@ class _LoginScreenState extends State<LoginScreen> {
     _password.dispose();
     _name.dispose();
     _phone.dispose();
-    _passcode.dispose();
-    _passcode2.dispose();
     _recovery.dispose();
     super.dispose();
   }
@@ -97,7 +101,7 @@ class _LoginScreenState extends State<LoginScreen> {
         const Text('M-TEK FIRE & SAFETY LTD',
             style: TextStyle(fontWeight: FontWeight.w800, letterSpacing: 1, fontSize: 13, color: Mtek.navy800)),
         const SizedBox(height: 4),
-        Text(title, style: const TextStyle(color: Mtek.gray500, fontSize: 13)),
+        Text(title, style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 13)),
         const SizedBox(height: 18),
       ],
     );
@@ -111,7 +115,7 @@ class _LoginScreenState extends State<LoginScreen> {
         _logoHeader('Sign in to your workspace'),
         TextField(controller: _email, decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline))),
         const SizedBox(height: 12),
-        TextField(controller: _password, obscureText: true, decoration: const InputDecoration(labelText: 'Password', prefixIcon: Icon(Icons.lock_outline))),
+        RevealPasswordField(controller: _password, label: 'Password', prefixIcon: Icons.lock_outline),
         const SizedBox(height: 16),
         if (_error != null)
           Padding(
@@ -124,6 +128,11 @@ class _LoginScreenState extends State<LoginScreen> {
               ? const SizedBox(width: 18, height: 18, child: CircularProgressIndicator(strokeWidth: 2, color: Colors.white))
               : const Text('Sign in'),
         ),
+        if (PreferencesController.instance.biometricsEnabled) ...[
+          const SizedBox(height: 8),
+          OutlinedButton.icon(onPressed: _busy ? null : _biometricSignIn,
+            icon: const Icon(Icons.fingerprint), label: const Text('Sign in with biometrics')),
+        ],
         const SizedBox(height: 10),
         TextButton(
           onPressed: () => setState(() { _signup = true; _error = null; }),
@@ -165,7 +174,7 @@ class _LoginScreenState extends State<LoginScreen> {
                 const SizedBox(height: 10),
                 TextField(controller: recovery, decoration: const InputDecoration(labelText: 'Recovery phrase (min 15 characters)')),
                 const SizedBox(height: 10),
-                TextField(controller: newPassword, obscureText: true, decoration: const InputDecoration(labelText: 'New password (min 6)')),
+                RevealPasswordField(controller: newPassword, label: 'New password (min 6)'),
                 if (dialogError != null) ...[
                   const SizedBox(height: 10),
                   Text(dialogError!, style: const TextStyle(color: Mtek.danger, fontSize: 12.5)),
@@ -221,9 +230,19 @@ class _LoginScreenState extends State<LoginScreen> {
         const SizedBox(height: 10),
         TextField(controller: _email, decoration: const InputDecoration(labelText: 'Email', prefixIcon: Icon(Icons.mail_outline))),
         const SizedBox(height: 10),
-        TextField(controller: _phone, keyboardType: TextInputType.phone, decoration: const InputDecoration(labelText: 'Phone number', prefixIcon: Icon(Icons.phone_outlined))),
+        CountryPhoneField(controller: _phone),
         const SizedBox(height: 10),
-        TextField(controller: _password, obscureText: true, decoration: const InputDecoration(labelText: 'Account password (min 6)', prefixIcon: Icon(Icons.lock_outline))),
+        OutlinedButton.icon(
+          onPressed: _pickPassportPhoto,
+          icon: _passportPhoto == null
+              ? const Icon(Icons.add_a_photo_outlined)
+              : AppImage(source: _passportPhoto!, title: 'Passport photograph',
+                  details: 'Selected staff registration passport photograph', width: 34, height: 34,
+                  borderRadius: BorderRadius.circular(20)),
+          label: Text(_passportPhoto == null ? 'Add passport photograph *' : 'Passport photograph selected — change'),
+        ),
+        const SizedBox(height: 10),
+        RevealPasswordField(controller: _password, label: 'Account password (min 6)', prefixIcon: Icons.lock_outline),
         const SizedBox(height: 14),
         Container(
           padding: const EdgeInsets.all(12),
@@ -245,28 +264,6 @@ class _LoginScreenState extends State<LoginScreen> {
           ),
         ),
         const SizedBox(height: 14),
-        Container(
-          padding: const EdgeInsets.all(12),
-          decoration: BoxDecoration(color: Mtek.goldTint, borderRadius: BorderRadius.circular(12)),
-          child: Column(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              const Row(children: [
-                Icon(Icons.draw_outlined, size: 17, color: Mtek.warn),
-                SizedBox(width: 7),
-                Text('SIGNATURE PASSCODE', style: TextStyle(fontSize: 11, fontWeight: FontWeight.w800, letterSpacing: 1, color: Mtek.warn)),
-              ]),
-              const SizedBox(height: 4),
-              const Text('Used to digitally sign receipts, invoices & MILS logs — no more signing on paper. Must differ from your password.',
-                  style: TextStyle(fontSize: 11.5, color: Mtek.gray600)),
-              const SizedBox(height: 10),
-              TextField(controller: _passcode, obscureText: true, decoration: const InputDecoration(labelText: 'Signature passcode (min 4)')),
-              const SizedBox(height: 8),
-              TextField(controller: _passcode2, obscureText: true, decoration: const InputDecoration(labelText: 'Repeat signature passcode')),
-            ],
-          ),
-        ),
-        const SizedBox(height: 12),
         if (Env.backendConfigured)
           // Real accounts always start as Sales (server-enforced too) — no
           // self-service Admin/CEO, for the same reason a bank teller can't
@@ -276,8 +273,8 @@ class _LoginScreenState extends State<LoginScreen> {
             padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 10),
             decoration: BoxDecoration(color: Mtek.gray100, borderRadius: BorderRadius.circular(10)),
             child: Row(
-              children: const [
-                Icon(Icons.info_outline, size: 16, color: Mtek.gray500),
+              children: [
+                Icon(Icons.info_outline, size: 16, color: Theme.of(context).colorScheme.onSurfaceVariant),
                 SizedBox(width: 8),
                 Expanded(
                   child: Text(
@@ -291,7 +288,7 @@ class _LoginScreenState extends State<LoginScreen> {
         else
           Row(
             children: [
-              const Text('Role', style: TextStyle(color: Mtek.gray500)),
+              Text('Role', style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant)),
               const SizedBox(width: 12),
               ChoiceChip(label: const Text('Admin'), selected: _role == 'admin', onSelected: (_) => setState(() => _role = 'admin')),
               const SizedBox(width: 8),
@@ -299,7 +296,7 @@ class _LoginScreenState extends State<LoginScreen> {
             ],
           ),
         const SizedBox(height: 10),
-        // Drawn signature is optional; the passcode is what authorises documents.
+        // Drawn signature is optional and used as a visual document mark.
         if (_showPad)
           SignaturePad(
             onDone: (bytes) {
@@ -337,12 +334,26 @@ class _LoginScreenState extends State<LoginScreen> {
 
   bool _busy = false;
 
+  Future<void> _biometricSignIn() async {
+    setState(() { _busy = true; _error = null; });
+    final credentials = await BiometricService.instance.login();
+    if (credentials == null) {
+      if (mounted) setState(() { _busy = false; _error = 'Biometric sign-in failed or no login has been saved yet.'; });
+      return;
+    }
+    final error = await AuthStore.instance.remoteSignIn(credentials.$1, credentials.$2);
+    if (mounted) setState(() { _busy = false; _error = error; });
+  }
+
   Future<void> _signIn() async {
     // REAL backend first (Supabase Auth + profiles role); offline dev
     // (backend not configured) falls back to the local directory.
     if (Env.backendConfigured) {
       setState(() { _busy = true; _error = null; });
       final remoteErr = await AuthStore.instance.remoteSignIn(_email.text, _password.text);
+      if (remoteErr == null && PreferencesController.instance.biometricsEnabled) {
+        await BiometricService.instance.saveLogin(_email.text.trim(), _password.text);
+      }
       if (!mounted) return;
       setState(() { _busy = false; _error = remoteErr; });
       return;
@@ -351,22 +362,38 @@ class _LoginScreenState extends State<LoginScreen> {
     setState(() => _error = err);
   }
 
+  Future<void> _pickPassportPhoto() async {
+    final picked = await FilePicker.platform.pickFiles(type: FileType.image, withData: true);
+    final file = picked == null || picked.files.isEmpty ? null : picked.files.first;
+    if (file?.bytes == null) return;
+    if (file!.bytes!.length > 1500000) {
+      setState(() => _error = 'Passport photograph must be smaller than 1.5 MB.');
+      return;
+    }
+    final ext = (file.extension ?? 'jpg').toLowerCase();
+    setState(() {
+      _passportPhoto = 'data:image/${ext == 'png' ? 'png' : 'jpeg'};base64,${base64Encode(file.bytes!)}';
+      _error = null;
+    });
+  }
+
   Future<void> _createAccount() async {
-    if (_passcode.text != _passcode2.text) {
-      setState(() => _error = 'Signature passcodes do not match');
+    if (_passportPhoto == null) {
+      setState(() => _error = 'A passport photograph is compulsory for registration.');
       return;
     }
     if (Env.backendConfigured) {
-      if (_phone.text.trim().isEmpty) {
-        setState(() => _error = 'Enter your phone number');
+      final phoneError = internationalPhoneError(_phone.text, required: true);
+      if (phoneError != null) {
+        setState(() => _error = phoneError);
         return;
       }
       if (_recovery.text.trim().length < 15) {
         setState(() => _error = 'Recovery phrase must be at least 15 characters');
         return;
       }
-      if (_recovery.text.trim() == _password.text || _recovery.text.trim() == _passcode.text) {
-        setState(() => _error = 'Recovery phrase must differ from your password and signature passcode');
+      if (_recovery.text.trim() == _password.text) {
+        setState(() => _error = 'Recovery phrase must differ from your password');
         return;
       }
     }
@@ -378,10 +405,10 @@ class _LoginScreenState extends State<LoginScreen> {
       final remoteErr = await AuthStore.instance.remoteSignUp(
         name: _name.text,
         email: _email.text,
-        phone: _phone.text,
+        phone: normalizeInternationalPhone(_phone.text),
         password: _password.text,
-        signaturePasscode: _passcode.text,
         recoveryString: _recovery.text.trim(),
+        passportPhoto: _passportPhoto!,
       );
       if (!mounted) return;
       setState(() { _busy = false; _error = remoteErr; });
@@ -391,9 +418,9 @@ class _LoginScreenState extends State<LoginScreen> {
       name: _name.text,
       email: _email.text,
       password: _password.text,
-      signaturePasscode: _passcode.text,
       role: _role,
       signaturePng: _signaturePng,
+      passportPhoto: _passportPhoto,
     );
     setState(() => _error = err);
   }

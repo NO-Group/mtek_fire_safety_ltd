@@ -6,17 +6,25 @@ import '../core/theme.dart';
 import '../core/widget_bridge.dart';
 import '../data/auth_store.dart';
 import '../data/store.dart';
+import 'screens/cloud_documents_screen.dart';
 import 'screens/customers_screen.dart';
 import 'screens/delivery_notes_screen.dart';
+import 'screens/gallery_screen.dart';
 import 'screens/generator_screen.dart';
 import 'screens/insights_screen.dart';
 import 'screens/invoices_screen.dart';
+import 'screens/letterhead_screen.dart';
 import 'screens/mils_screen.dart';
 import 'screens/notifications_screen.dart';
+import 'screens/office_documents_screen.dart';
+import 'screens/office_sheets_screen.dart';
+import 'screens/office_slides_screen.dart';
+import 'screens/payment_vouchers_screen.dart';
 import 'screens/receipts_screen.dart';
 import 'screens/sales_screen.dart';
 import 'screens/staff_screen.dart';
 import 'screens/stock_screen.dart';
+import 'screens/stock_receipts_screen.dart';
 import 'screens/settings_screen.dart';
 import 'screens/summary_screen.dart';
 import 'screens/transactions_screen.dart';
@@ -36,16 +44,24 @@ const _insights = Destination('insights', 'Insights', Icons.insights_outlined, I
 const _transactions = Destination('transactions', 'Transactions', Icons.swap_horiz_outlined, Icons.swap_horiz, TransactionsScreen());
 const _customers = Destination('customers', 'Customers', Icons.people_outline, Icons.people, CustomersScreen());
 const _receipts = Destination('receipts', 'Receipts', Icons.receipt_long_outlined, Icons.receipt_long, ReceiptsScreen());
+const _vouchers = Destination('vouchers', 'Payment Vouchers', Icons.payments_outlined, Icons.payments, PaymentVouchersScreen());
 const _invoices = Destination('invoices', 'Invoices', Icons.request_quote_outlined, Icons.request_quote, InvoicesScreen());
 const _waybills = Destination('waybills', 'Waybills', Icons.local_shipping_outlined, Icons.local_shipping, WaybillsScreen());
 const _deliveryNotes = Destination('deliverynotes', 'Delivery Notes', Icons.inventory_2_outlined, Icons.inventory_2, DeliveryNotesScreen());
 const _mils = Destination('mils', 'MILS', Icons.build_circle_outlined, Icons.build_circle, MilsScreen());
 const _sales = Destination('sales', 'Sales', Icons.point_of_sale_outlined, Icons.point_of_sale, SalesScreen());
 const _stock = Destination('stock', 'Stock', Icons.inventory_2_outlined, Icons.inventory_2, StockScreen());
+const _gallery = Destination('gallery', 'Gallery', Icons.photo_library_outlined, Icons.photo_library, GalleryScreen());
+const _stockReceipts = Destination('stockreceipts', 'Stock Receipts', Icons.playlist_add_check_outlined, Icons.playlist_add_check, StockReceiptsScreen());
 const _summary = Destination('summary', 'Summary', Icons.summarize_outlined, Icons.summarize, SummaryScreen());
 const _docs = Destination('docs', 'Documents', Icons.draw_outlined, Icons.draw, GeneratorScreen());
+const _cloudDocs = Destination('clouddocs', 'Cloud Documents', Icons.cloud_outlined, Icons.cloud_done, CloudDocumentsScreen());
+const _officeDocs = Destination('officedocs', 'Office Documents', Icons.description_outlined, Icons.description, OfficeDocumentsScreen());
+const _officeSheets = Destination('officesheets', 'Office Sheets', Icons.grid_on_outlined, Icons.grid_on, OfficeSheetsScreen());
+const _officeSlides = Destination('officeslides', 'Office Slides', Icons.slideshow_outlined, Icons.slideshow, OfficeSlidesScreen());
 const _notifications = Destination('notifications', 'Notifications', Icons.notifications_outlined, Icons.notifications, NotificationsScreen());
 const _staff = Destination('staff', 'Staff', Icons.badge_outlined, Icons.badge, StaffScreen());
+const _letterhead = Destination('letterhead', 'Letterhead', Icons.article_outlined, Icons.article, LetterheadScreen());
 
 const _settings = Destination('settings', 'Settings', Icons.settings_outlined, Icons.settings, SettingsScreen());
 
@@ -56,29 +72,47 @@ const _settings = Destination('settings', 'Settings', Icons.settings_outlined, I
 List<Destination> destinationsFor(String? role) {
   // Authority: CEO > Admin > Sales. Settings is visible to EVERY role
   // (owner directive 2026-09-01) — Account/Recovery/Preferences/About are
-  // universal, while the management controls inside it (VAT, serial reseed,
+  // universal, while the management controls inside it (serial reseed,
   // stock seed import) stay CEO-only. Stock editing is CEO/Admin.
-  if (role == 'ceo' || role == 'admin') return _allDestinations;
+  if (role == 'ceo') return _ceoDestinations;
+  if (role == 'admin') return _allDestinations;
   return const [
-    _sales, _stock, _customers, _receipts, _invoices, _waybills, _deliveryNotes, _docs, _notifications, _settings,
+    _sales, _transactions, _stock, _gallery, _customers, _receipts, _invoices, _waybills, _deliveryNotes, _docs, _officeDocs, _officeSheets, _officeSlides, _cloudDocs, _notifications, _settings,
   ];
 }
 
-/// The complete management destination set (CEO view).
+/// CEO receives the private official-letter composer in addition to all
+/// operational destinations. Admin cannot navigate to or render it.
+const _ceoDestinations = <Destination>[
+  _insights, _transactions, _customers, _receipts, _vouchers, _invoices, _waybills, _deliveryNotes,
+  _mils, _sales, _stock, _gallery, _stockReceipts, _summary, _docs, _officeDocs, _officeSheets, _officeSlides, _cloudDocs, _letterhead, _notifications, _staff, _settings,
+];
+
+/// The complete operational destination set (admin view).
 const _allDestinations = <Destination>[
-  _insights, _transactions, _customers, _receipts, _invoices, _waybills, _deliveryNotes,
-  _mils, _sales, _stock, _summary, _docs, _notifications, _staff, _settings,
+  _insights, _transactions, _customers, _receipts, _vouchers, _invoices, _waybills, _deliveryNotes,
+  _mils, _sales, _stock, _gallery, _stockReceipts, _summary, _docs, _officeDocs, _officeSheets, _officeSlides, _cloudDocs, _notifications, _staff, _settings,
 ];
 
 /// Kept for backwards compatibility (admin view).
 const destinations = <Destination>[
-  _insights, _transactions, _customers, _receipts, _invoices, _waybills, _deliveryNotes,
-  _mils, _sales, _stock, _summary, _docs, _notifications, _staff, _settings,
+  _insights, _transactions, _customers, _receipts, _vouchers, _invoices, _waybills, _deliveryNotes,
+  _mils, _sales, _stock, _gallery, _stockReceipts, _summary, _docs, _officeDocs, _officeSheets, _officeSlides, _cloudDocs, _notifications, _staff, _settings,
 ];
 
-/// Primary destinations for the phone bottom bar; everything else lives
-/// behind "More" (opens the drawer).
-const _bottomBarIndexes = [0, 8, 9, 7]; // Insights, Sales, Stock, MILS
+Widget _freshScreen(String id) => switch (id) {
+  'insights' => InsightsScreen(), 'transactions' => TransactionsScreen(),
+  'customers' => CustomersScreen(), 'receipts' => ReceiptsScreen(),
+  'vouchers' => PaymentVouchersScreen(),
+  'invoices' => InvoicesScreen(), 'waybills' => WaybillsScreen(),
+  'deliverynotes' => DeliveryNotesScreen(), 'mils' => MilsScreen(),
+  'sales' => SalesScreen(), 'stock' => StockScreen(), 'gallery' => GalleryScreen(),
+  'stockreceipts' => StockReceiptsScreen(), 'summary' => SummaryScreen(),
+  'docs' => GeneratorScreen(), 'officedocs' => OfficeDocumentsScreen(),
+  'officesheets' => OfficeSheetsScreen(), 'officeslides' => OfficeSlidesScreen(), 'clouddocs' => CloudDocumentsScreen(), 'letterhead' => LetterheadScreen(),
+  'notifications' => NotificationsScreen(), 'staff' => StaffScreen(),
+  _ => SettingsScreen(),
+};
 
 /// Responsive shell — four tiers:
 ///   ≥1280px : NavigationRail with extended labels (desktop)
@@ -97,6 +131,7 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
   final _scaffoldKey = GlobalKey<ScaffoldState>();
   Timer? _notifyTimer;
   Timer? _dataTimer;
+  Timer? _sessionTimer;
 
   List<Destination> get _visible => destinationsFor(AuthStore.instance.current?.role);
 
@@ -118,7 +153,15 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     // only re-downloaded when the server reports something changed.
     unawaited(AppStore.instance.refreshRemote());
     _dataTimer = Timer.periodic(const Duration(seconds: 8), (_) {
-      unawaited(AppStore.instance.pollChanges());
+      // Always pull the authoritative shared dataset. Relying on an audit
+      // change stamp allowed an account with a stale/rejected local queue to
+      // miss changes made by the CEO or another member of staff.
+      unawaited(AppStore.instance.refreshRemote());
+    });
+    // Access JWTs are short-lived. Check every 30 minutes while the app stays
+    // open, refreshing only when less than five minutes remain.
+    _sessionTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+      unawaited(AuthStore.instance.ensureFreshSession());
     });
     // Jump to a screen requested by a home-widget tap / launcher shortcut.
     WidgetBridge.requestedScreen.addListener(_applyRequestedScreen);
@@ -131,15 +174,23 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     WidgetBridge.requestedScreen.removeListener(_applyRequestedScreen);
     _notifyTimer?.cancel();
     _dataTimer?.cancel();
+    _sessionTimer?.cancel();
     super.dispose();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      unawaited(AppStore.instance.refreshRemote());
-      unawaited(AppStore.instance.refreshNotifications());
-    }
+    if (state == AppLifecycleState.resumed) unawaited(_resumeOnlineSession());
+  }
+
+  Future<void> _resumeOnlineSession() async {
+    // Refresh authentication first; otherwise the simultaneous data and
+    // notification calls can both leave the background with an expired JWT.
+    await AuthStore.instance.ensureFreshSession();
+    await Future.wait([
+      AppStore.instance.refreshRemote(),
+      AppStore.instance.refreshNotifications(),
+    ]);
   }
 
   void _applyRequestedScreen() {
@@ -166,33 +217,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     if (_index >= visible.length) _index = 0;
     final dest = visible[_index];
 
-    Widget body;
-    if (useRail) {
-      body = Row(children: [
-        _rail(extended: extended),
-        Expanded(
-          child: Stack(children: [
-            const Positioned.fill(child: WatermarkBackground()),
-            dest.screen,
-          ]),
-        ),
-      ]);
-    } else {
-      body = Stack(children: [
-        const Positioned.fill(child: WatermarkBackground()),
-        dest.screen,
+    Widget liveBody() {
+      final screen = _freshScreen(dest.id);
+      if (useRail) {
+        return Row(children: [
+          _rail(extended: extended),
+          Expanded(child: Stack(children: [
+            const Positioned.fill(child: WatermarkBackground()), screen,
+          ])),
+        ]);
+      }
+      return Stack(children: [
+        const Positioned.fill(child: WatermarkBackground()), screen,
       ]);
     }
 
     return Scaffold(
       key: _scaffoldKey,
       appBar: _appBar(dest),
-      drawer: useRail ? null : _drawer(context),
+      drawer: _drawer(context),
       // Every page re-renders whenever the store changes (local edit OR a
       // background refresh from the server), not just the notification badge.
       body: AnimatedBuilder(
         animation: AppStore.instance,
-        builder: (context, _) => body,
+        // Return a fresh screen widget so Flutter actually rebuilds its data
+        // reads after cloud restore/sync; reusing the canonical const instance
+        // caused Insights, Summary and other pages to retain pre-install values.
+        builder: (context, _) => liveBody(),
       ),
       bottomNavigationBar: useBottomBar ? _bottomBar() : null,
     );
@@ -270,26 +321,13 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ),
         const SizedBox(width: 4),
         _rolePill(user?.role ?? ''),
-        const SizedBox(width: 4),
-        IconButton(
-          tooltip: 'Sign out',
-          icon: const Icon(Icons.logout, color: Colors.white),
-          onPressed: () => AuthStore.instance.signOut(),
-        ),
       ],
-      leading: useRailTertiary()
-          ? null
-          : IconButton(
-              icon: const Icon(Icons.menu, color: Colors.white),
-              onPressed: () => _scaffoldKey.currentState?.openDrawer(),
-            ),
+      leading: IconButton(
+        tooltip: 'Menu',
+        icon: const Icon(Icons.menu, color: Colors.white),
+        onPressed: () => _scaffoldKey.currentState?.openDrawer(),
+      ),
     );
-  }
-
-  bool useRailTertiary() {
-    // Matches the rail body condition; the AppBar hides its own menu button
-    // when the rail is already providing navigation.
-    return MediaQuery.of(context).size.width >= 1000;
   }
 
   Widget _rolePill(String role) {
@@ -301,19 +339,22 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     return Container(
       margin: const EdgeInsets.only(right: 4),
       padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
-      decoration: BoxDecoration(
-        color: bg,
-        borderRadius: BorderRadius.circular(999),
-      ),
-      child: Text(role.toUpperCase(),
-          style: TextStyle(fontSize: 10.5, fontWeight: FontWeight.w800, letterSpacing: .8, color: fg)),
+      decoration: BoxDecoration(color: bg, borderRadius: BorderRadius.circular(999)),
+      child: Text(role.toUpperCase(), style: TextStyle(
+        fontSize: 10.5, fontWeight: FontWeight.w800, letterSpacing: .8, color: fg)),
     );
   }
 
   Widget _rail({required bool extended}) {
     return Container(
       decoration: const BoxDecoration(gradient: Mtek.navyGradient),
-      child: NavigationRail(
+      child: LayoutBuilder(builder: (context, constraints) => Scrollbar(
+        thumbVisibility: true,
+        child: SingleChildScrollView(
+          primary: true,
+          child: ConstrainedBox(
+            constraints: BoxConstraints(minHeight: constraints.maxHeight),
+            child: NavigationRail(
         selectedIndex: _index,
         onDestinationSelected: (i) => setState(() => _index = i),
         extended: extended,
@@ -342,26 +383,33 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
               label: Text(d.label),
             ),
         ],
-      ),
+            ),
+          ),
+        ),
+      )),
     );
   }
 
   Widget _bottomBar() {
-    final visibleBottom = AuthStore.instance.isManagement
-        ? _bottomBarIndexes.where((i) => i < _visible.length).toList()
-        : [for (var i = 0; i < _visible.length && i < 4; i++) i];
+    // The top-left burger already opens the complete navigation drawer, so
+    // the taskbar contains destinations only—never a duplicate "More" item.
+    final preferredIds = AuthStore.instance.isManagement
+        ? const ['insights', 'sales', 'transactions', 'stock']
+        : const ['sales', 'transactions', 'stock', 'customers'];
+    final visibleBottom = preferredIds
+        .map((id) => _visible.indexWhere((d) => d.id == id))
+        .where((i) => i >= 0)
+        .toList();
+    // When a drawer-only screen is active, show it in the final taskbar slot
+    // so NavigationBar always has a truthful selected destination.
+    if (!visibleBottom.contains(_index)) {
+      if (visibleBottom.length >= 4) visibleBottom.removeLast();
+      visibleBottom.add(_index);
+    }
     return NavigationBar(
       height: 68,
-      selectedIndex: visibleBottom.indexOf(_index) == -1
-          ? visibleBottom.length
-          : visibleBottom.indexOf(_index),
-      onDestinationSelected: (i) {
-        if (i < visibleBottom.length) {
-          setState(() => _index = visibleBottom[i]);
-        } else {
-          _scaffoldKey.currentState?.openDrawer();
-        }
-      },
+      selectedIndex: visibleBottom.indexOf(_index),
+      onDestinationSelected: (i) => setState(() => _index = visibleBottom[i]),
       destinations: [
         for (final idx in visibleBottom)
           NavigationDestination(
@@ -369,11 +417,6 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
             selectedIcon: Icon(_visible[idx].selectedIcon),
             label: _visible[idx].label,
           ),
-        const NavigationDestination(
-          icon: Icon(Icons.menu),
-          selectedIcon: Icon(Icons.menu),
-          label: 'More',
-        ),
       ],
     );
   }
@@ -424,6 +467,18 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
         ),
         for (final d in _visible)
           NavigationDrawerDestination(icon: Icon(d.icon), label: Text(d.label)),
+        const Padding(
+          padding: EdgeInsets.symmetric(horizontal: 20, vertical: 6),
+          child: Divider(),
+        ),
+        ListTile(
+          leading: const Icon(Icons.logout),
+          title: const Text('Sign out'),
+          onTap: () {
+            Navigator.pop(context);
+            AuthStore.instance.signOut();
+          },
+        ),
       ],
     );
   }

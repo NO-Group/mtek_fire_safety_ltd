@@ -2,8 +2,11 @@
     <!-- The app is 100% server-backed (Supabase Auth + data-api Edge Function) —
          INTERNET is required in every build type, not just debug. -->
     <uses-permission android:name="android.permission.INTERNET"/>
+    <uses-permission android:name="android.permission.CAMERA"/>
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS"/>
+    <uses-permission android:name="android.permission.USE_BIOMETRIC"/>
     <application
-        android:label="MFSL Inventory"
+        android:label="MFSL Office"
         android:name="${applicationName}"
         android:icon="@mipmap/ic_launcher">
         <activity
@@ -40,7 +43,7 @@
             android:label="@string/app_name">
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE"/>
-                <action android:name="com.n_o_group.mfsl.WIDGET_REFRESH"/>
+                <action android:name="com.n_o_group.mfsl_office.WIDGET_REFRESH"/>
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

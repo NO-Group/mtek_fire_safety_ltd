@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # ============================================================================
-# MFSL Inventory - Android build + publish (GitHub Actions / any Linux box).
+# MFSL Office - Android build + publish (GitHub Actions / any Linux box).
 #
 # ALL CI logic lives here in ci/ so that .github/workflows/build-mfsl.yml
 # never has to change: editing files under .github/workflows/ requires a
@@ -39,7 +39,7 @@ flutter pub get
 # Render every document type headlessly first: a PDF layout/asset bug must
 # fail the build here with the real exception (see app/test/pdf_build_test.dart).
 set +e
-flutter test test/pdf_build_test.dart > "${RUNNER_TEMP:-/tmp}/pdf-test.log" 2>&1
+flutter test > "${RUNNER_TEMP:-/tmp}/pdf-test.log" 2>&1
 TEST_RC=$?
 set -e
 tail -80 "${RUNNER_TEMP:-/tmp}/pdf-test.log"
@@ -55,7 +55,18 @@ if command -v gh >/dev/null && [ -n "${GH_TOKEN:-}" ]; then
       "https://uploads.github.com/repos/$R/releases/$RID/assets?name=pdf-test.log" >/dev/null || true
   fi
 fi
-[ "$TEST_RC" -eq 0 ] || { echo "PDF render test FAILED (see pdf-test.log on the ci release)"; exit "$TEST_RC"; }
+if [ "$TEST_RC" -ne 0 ]; then
+  echo "PDF render test FAILED (see pdf-test.log on the ci release)"
+  # Keep compiler/test failures readable even when the Actions log CDN is
+  # unavailable: attach the final lines as a commit comment via GitHub's API.
+  if command -v gh >/dev/null && [ -n "${GH_TOKEN:-}" ] && [ -n "${GITHUB_SHA:-}" ]; then
+    TAIL=$(tail -c 12000 "${RUNNER_TEMP:-/tmp}/pdf-test.log")
+    gh api "repos/$R/commits/$GITHUB_SHA/comments" -f body="Build diagnostic:\n\n\`\`\`text\n$TAIL\n\`\`\`" >/dev/null 2>&1 || true
+    printf 'BUILD FAILED at %s\n\n```text\n%s\n```\n' "$GITHUB_SHA" "$TAIL" > "${RUNNER_TEMP:-/tmp}/failed-build-notes.md"
+    gh release edit ci --notes-file "${RUNNER_TEMP:-/tmp}/failed-build-notes.md" >/dev/null 2>&1 || true
+  fi
+  exit "$TEST_RC"
+fi
 # Rasterise the rendered PDFs (page 1, 70 dpi) and commit them to docs/previews
 # so document layout can be reviewed without a device. Best-effort.
 if command -v pdftoppm >/dev/null || (sudo apt-get install -y -qq poppler-utils >/dev/null 2>&1); then
@@ -68,7 +79,40 @@ if command -v pdftoppm >/dev/null || (sudo apt-get install -y -qq poppler-utils 
     git add docs/previews && git diff --cached --quiet || \
     ( git commit -qm "ci: refresh PDF layout previews [skip ci]" && git push -q origin "HEAD:${GITHUB_REF_NAME}" ) ) || true
 fi
-flutter build apk --release
+# Reusable production identity. Once the two repository secrets are installed,
+# every APK is signed by the same key and can update earlier MFSL Office builds.
+if [ -n "${MFSL_ANDROID_KEYSTORE_BASE64:-}" ] && [ -n "${MFSL_SIGNING_PASSWORD:-}" ]; then
+  KEYSTORE="${RUNNER_TEMP:-/tmp}/mfsl-office-android.p12"
+  printf '%s' "$MFSL_ANDROID_KEYSTORE_BASE64" | base64 --decode > "$KEYSTORE"
+  chmod 600 "$KEYSTORE"
+  export MFSL_ANDROID_KEYSTORE="$KEYSTORE"
+  export MFSL_ANDROID_STORE_PASSWORD="$MFSL_SIGNING_PASSWORD"
+  export MFSL_ANDROID_KEY_PASSWORD="$MFSL_SIGNING_PASSWORD"
+  export MFSL_ANDROID_KEY_ALIAS="com.n_o_group.mfsl_office"
+  echo "Building with the persistent MFSL Office production signing key."
+else
+  echo "::warning::Production Android signing secrets are absent; using the debug identity."
+fi
+# Publish each APK with a strictly increasing Android versionCode. Without
+# this, Android treats a newer download as the same/previous version instead
+# of offering an in-place upgrade.
+BUILD_NUMBER="${GITHUB_RUN_NUMBER:-6}"
+BUILD_NAME="0.3.0"
+set +e
+flutter build apk --release \
+  --build-name="$BUILD_NAME" \
+  --build-number="$BUILD_NUMBER" \
+  --dart-define="APP_VERSION=${BUILD_NAME}+${BUILD_NUMBER}" \
+  > "${RUNNER_TEMP:-/tmp}/apk-build.log" 2>&1
+BUILD_RC=$?
+set -e
+tail -100 "${RUNNER_TEMP:-/tmp}/apk-build.log"
+if [ "$BUILD_RC" -ne 0 ]; then
+  TAIL=$(tail -c 14000 "${RUNNER_TEMP:-/tmp}/apk-build.log")
+  printf 'APK BUILD FAILED at %s\n\n```text\n%s\n```\n' "${GITHUB_SHA:-unknown}" "$TAIL" > "${RUNNER_TEMP:-/tmp}/failed-build-notes.md"
+  gh release edit ci --notes-file "${RUNNER_TEMP:-/tmp}/failed-build-notes.md" >/dev/null 2>&1 || true
+  exit "$BUILD_RC"
+fi
 
 APK="build/app/outputs/flutter-apk/app-release.apk"
 test -s "$APK"
@@ -78,7 +122,7 @@ cp "$APK" "$STAGE"
 
 # --- 3. Publish to the rolling "ci" release (raw asset, no zip wrapper) -------
 TAG="ci"
-TITLE="MFSL Inventory - auto builds (rolling)"
+TITLE="MFSL Office - auto builds (rolling)"
 NOTES="$(mktemp)"
 SHA="${GITHUB_SHA:-local}"
 REF="${GITHUB_REF_NAME:-local}"
@@ -90,7 +134,7 @@ REF="${GITHUB_REF_NAME:-local}"
   echo ""
   echo "- \`MFSL.Inventory.apk\` - sideload onto Android (open this link on the phone)."
   echo "- \`MFSL.Inventory.Setup.msix\` - Windows installer (from the Windows job)."
-  echo "- \`MFSL-Inventory-portable.zip\` - portable Windows folder (from the Windows job)."
+  echo "- \`MFSL-Office-portable.zip\` - portable Windows folder (from the Windows job)."
 } >"$NOTES"
 
 # View-or-create, then upload with retries: the Windows job runs in parallel

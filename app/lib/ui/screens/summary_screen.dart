@@ -135,7 +135,10 @@ class _SummaryScreenState extends State<SummaryScreen> {
       _ => (DateTime(now.year, now.month), 'This month'),
     };
 
-    return ListView(
+    return RefreshIndicator(
+      onRefresh: () async { await AppStore.instance.refreshRemote(); },
+      child: ListView(
+      physics: const AlwaysScrollableScrollPhysics(),
       padding: const EdgeInsets.all(20),
       children: [
         PageHeader(
@@ -158,7 +161,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
               ChoiceChip(
                 label: Text(p.$2),
                 selected: _period == p.$1,
-                selectedColor: Mtek.brandTint,
+                selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
                 onSelected: (_) => setState(() => _period = p.$1),
               ),
           ],
@@ -278,6 +281,7 @@ class _SummaryScreenState extends State<SummaryScreen> {
           );
         }),
       ],
+    ),
     );
   }
 }

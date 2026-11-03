@@ -14,22 +14,20 @@
 //
 // Function secrets (dashboard → Edge Functions → Secrets):
 //   MONGODB_URI   (your Atlas connection string)
-//   MTEK_CEO_SIG  (the CEO signature passcode)
 //   SUPABASE_SECRET_KEY(S) — Supabase default, leave as-is
 //
 // The apps call:  https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/...
 //                 Authorization: Bearer <Supabase JWT>
 // ============================================================================
 
-// deno-lint-ignore no-import-assertions
-import { MongoClient, ObjectId } from 'https://deno.land/x/mongo@v0.32.0/mod.ts';
-// DRIVER SWAP (edge-runtime activation fix): the official npm:mongodb driver
-// bundles to many MB and the function uploaded but NEVER activated — the
-// platform silently kept serving the last healthy deployment (proven with a
-// minimal canary that activated instantly, and with a lazy-import variant
-// that still failed). x/mongo is a small pure-Deno driver with the same
-// CRUD surface this API uses (find/sort/limit/toArray, insertOne, updateOne,
-// updateMany, $-operators are all server-side and driver-agnostic).
+import { MongoClient, ObjectId } from 'npm:mongodb@6.3.0';
+// DRIVER: official npm:mongodb. A 3-driver probe from a GitHub runner
+// (2026-09-03, same URI/second) showed Node mongodb + Deno npm:mongodb
+// CONNECTED while deno.land/x/mongo@v0.32.0 failed with Atlas "bad auth" —
+// the pure-Deno driver's SCRAM handshake is rejected by this cluster, so the
+// weeks of "bad auth" were never a credentials problem. The earlier npm
+// activation trouble was tied to the corrupted `data-api` function name,
+// which is no longer used (this is data-api2, delete+create on each deploy).
 
 // ---- environment (Function secrets — see header comment above) --------------
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are auto-injected by the Supabase
@@ -39,28 +37,16 @@ const SUPABASE_URL = Deno.env.get('SUPABASE_URL') ?? '';
 const SERVICE_ROLE =
   Deno.env.get('SUPABASE_SERVICE_ROLE_KEY') ??
   Deno.env.get('SUPABASE_SECRET_KEY') ??
-  Deno.env.get('SUPABASE_ANON_KEY') ??
   '';
+const ANON_KEY = Deno.env.get('SUPABASE_ANON_KEY') ?? '';
 // The CEO identity is locked to this email (owner directive) and, optionally,
 // a specific Supabase Auth UID if MTEK_CEO_UID is set as a secret.
 const CEO_EMAIL = 'mtekfiresafetyltd@gmail.com';
+const CEO_PHONE = '+2348033498452';
 const CEO_UID = Deno.env.get('MTEK_CEO_UID') ?? '';
-// The CEO signature passcode (owner directive 2026-09-02 — 093618).
-// HARDCODED ON PURPOSE: an old MTEK_CEO_SIG function secret previously
-// overrode the directive, so the CEO's passcode silently never matched.
-// To change the CEO passcode later: edit this constant AND bump
-// SIG_RESET_ID below, then redeploy (or rotate in-app via Settings →
-// Account → Signature passcode, which sticks — see the self-heal note).
-const CEO_SIG = '093618';
-// One-time passcode reset marker: whenever this value differs from the
-// profile's stored sig_reset, the CEO's stored signature hash is re-bound
-// to CEO_SIG exactly once (then the marker is written). Bump it to force a
-// new server-side reset; between bumps, in-app passcode changes STICK
-// (the previous unconditional self-heal silently reverted every change).
-const SIG_RESET_ID = '2026-09-02a';
 // Bundle marker returned by GET /health so a deploy can be VERIFIED from
 // the outside (bump whenever index.ts changes).
-const BUNDLE_VERSION = '2026-09-02j';
+const BUNDLE_VERSION = '2026-09-19-office-suite1';
 // True when this GoTrue user is the locked CEO identity (by UID or email).
 const isCeoUser = (id: unknown, email: unknown) =>
   String(id ?? '') === CEO_UID || String(email ?? '').toLowerCase() === CEO_EMAIL;
@@ -85,16 +71,18 @@ const SECTION_DBS = Object.values(DB);
 let client: MongoClient | null = null;
 async function db(name: string) {
   if (!client) {
-    client = new MongoClient();
-    await client.connect(Deno.env.get('MONGODB_URI') ?? '');
+    const c = new MongoClient(Deno.env.get('MONGODB_URI') ?? '', { serverSelectionTimeoutMS: 8000 });
+    await c.connect();
+    client = c;
   }
-  return client.database(name);
+  return client.db(name);
 }
 const coll = {
   serials: () => db(DB.core).then(d => d.collection('serials')),
   settings: () => db(DB.core).then(d => d.collection('settings')),
   products: () => db(DB.inventory).then(d => d.collection('products')),
   adjustments: () => db(DB.inventory).then(d => d.collection('stock_adjustments')),
+  stockReceipts: () => db(DB.inventory).then(d => d.collection('stock_receipts')),
   profiles: () => db(DB.people).then(d => d.collection('profiles')),
   customers: () => db(DB.people).then(d => d.collection('customers')),
   sales: () => db(DB.billing).then(d => d.collection('sales')),
@@ -102,16 +90,23 @@ const coll = {
   invoices: () => db(DB.billing).then(d => d.collection('invoices')),
   receipts: () => db(DB.billing).then(d => d.collection('receipts')),
   payments: () => db(DB.billing).then(d => d.collection('invoice_payments')),
+  vouchers: () => db(DB.billing).then(d => d.collection('payment_vouchers')),
   mils: () => db(DB.mils).then(d => d.collection('logs')),
   archive: () => db(DB.documents).then(d => d.collection('archive')),
+  cloudDocs: () => db(DB.documents).then(d => d.collection('cloud_files')),
+  officeDocs: () => db(DB.documents).then(d => d.collection('office_documents')),
+  officeFiles: () => db(DB.documents).then(d => d.collection('office_files')),
   audit: () => db(DB.audit).then(d => d.collection('events')),
   notifications: () => db(DB.core).then(d => d.collection('notifications')),
 };
 
 // ---- helpers ----------------------------------------------------------------
 const pad9 = (n: number) => String(n).padStart(9, '0');
+// insertOne helper (npm driver resolves to { insertedId }).
+// deno-lint-ignore no-explicit-any
+const ins = async (c: Promise<any>, doc: Record<string, unknown>) => (await c).insertOne(doc);
 const fmtN = (n: number) => '₦' + Math.round(n).toLocaleString('en-NG');
-const BOOK_TYPES = ['receiptIssue', 'receipt', 'invoice', 'mils', 'waybill', 'deliverynote'];
+const BOOK_TYPES = ['receiptIssue', 'receipt', 'invoice', 'mils', 'waybill', 'deliverynote', 'stockreceipt', 'paymentvoucher'];
 const now = () => new Date().toISOString();
 
 function json(data: unknown, status = 200) {
@@ -146,17 +141,7 @@ async function notify(kind: string, title: string, message: string, ref: string,
 // ---- auth: Supabase JWT → MongoDB profile ------------------------------------
 interface Profile {
   uid: string; email: string; name: string; role: string;
-  sig_hash: string; sig_salt: string;
 }
-const hashPass = (secret: string, salt: string) => {
-  // scrypt via WebCrypto is unavailable here, so we use HMAC-SHA512
-  // (salt+secret, key='mtek-store-salt') — deterministic and salted.
-  // Kept byte-identical with backend/scripts/seed-mongo.js so a passcode
-  // seeded there verifies correctly here.
-  return hmacHex(`${salt}${secret}`, 'mtek-store-salt');
-};
-// Recovery strings use a SEPARATE HMAC key from signature passcodes so a
-// leaked signature hash can never be replayed as a password-recovery hash.
 const hashRecovery = (secret: string, salt: string) => hmacHex(`${salt}${secret}`, 'mtek-recovery-salt');
 async function hmacHex(message: string, key: string): Promise<string> {
   const enc = new TextEncoder();
@@ -166,6 +151,22 @@ async function hmacHex(message: string, key: string): Promise<string> {
 }
 
 const profileCache = new Map<string, { value: Profile; expires: number }>();
+
+/// Passport photos belong in MongoDB, never Supabase Auth metadata. Auth
+/// metadata is embedded in every JWT; a base64 passport photo made the
+/// Authorization header exceed the Edge gateway limit and produced HTTP 520.
+async function removePhotoFromAuthMetadata(user: Record<string, unknown>): Promise<boolean> {
+  const metadata = (user.user_metadata ?? {}) as Record<string, unknown>;
+  if (typeof metadata.passport_photo !== 'string' || !metadata.passport_photo) return false;
+  const r = await fetch(`${SUPABASE_URL}/auth/v1/admin/users/${String(user.id ?? '')}`, {
+    method: 'PUT',
+    headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ user_metadata: { ...metadata, passport_photo: null } }),
+  });
+  if (!r.ok) throw new Error(`Could not repair oversized Auth metadata (${r.status})`);
+  return true;
+}
+
 async function auth(req: Request): Promise<Profile> {
   const jwt = (req.headers.get('authorization') ?? '').replace(/^Bearer\s+/i, '');
   if (!jwt) throw new HttpErr(401, 'Missing bearer token');
@@ -178,7 +179,7 @@ async function auth(req: Request): Promise<Profile> {
   let user: { id: string; email?: string; user_metadata?: Record<string, unknown> };
   try {
     const r = await fetch(`${SUPABASE_URL}/auth/v1/user`, {
-      headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${jwt}` },
+      headers: { apikey: ANON_KEY, Authorization: `Bearer ${jwt}` },
     });
     if (!r.ok) throw new HttpErr(401, 'Invalid or expired token');
     user = await r.json();
@@ -194,15 +195,11 @@ async function auth(req: Request): Promise<Profile> {
   let p = await profiles.findOne({ _id: user.id }) as Record<string, unknown> | null;
   const isCeo = user.id === CEO_UID || String(user.email ?? '').toLowerCase() === CEO_EMAIL;
   if (!p) {
-    const salt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
     p = {
       _id: user.id,
       email: String(user.email ?? '').toLowerCase(),
       full_name: (user.user_metadata?.full_name as string) || (isCeo ? 'CEO' : String(user.email ?? 'staff').split('@')[0]),
       role: isCeo ? 'ceo' : 'sales', // the CEO identity is locked by hardcode
-      sig_salt: salt,
-      sig_hash: isCeo && CEO_SIG ? await hashPass(CEO_SIG, salt) : null,
-      sig_reset: SIG_RESET_ID,
       created_at: now(),
     };
     await profiles.insertOne(p as Record<string, unknown>);
@@ -210,26 +207,13 @@ async function auth(req: Request): Promise<Profile> {
     await profiles.updateOne({ _id: user.id }, { $set: { role: 'ceo' } });
     p.role = 'ceo';
   }
-  // Self-heal the CEO's SIGNATURE PASSCODE — but only ONCE per SIG_RESET_ID
-  // (owner directive 2026-09-02 → 093618). Gating on the marker means: a
-  // deploy with a bumped SIG_RESET_ID force-applies the new passcode even
-  // though an old hash is stored (the "new passcode not recognised" bug),
-  // while the CEO's own in-app passcode rotations (Settings → Account)
-  // stick — the old unconditional self-heal silently reverted those on the
-  // very next call. Also guarantees role='ceo'.
-  if (isCeo && CEO_SIG && (p as Record<string, unknown>).sig_reset !== SIG_RESET_ID) {
-    const salt = String(p.sig_salt ?? '').slice(0, 16) || crypto.randomUUID().replaceAll('-', '').slice(0, 16);
-    const wantHash = await hashPass(CEO_SIG, salt);
-    await profiles.updateOne(
-      { _id: user.id },
-      { $set: { role: 'ceo', sig_salt: salt, sig_hash: wantHash, sig_reset: SIG_RESET_ID, email: String(user.email ?? '').toLowerCase() } });
-    p.role = 'ceo'; p.sig_salt = salt; p.sig_hash = wantHash;
-    p.email = String(user.email ?? '').toLowerCase();
-    (p as Record<string, unknown>).sig_reset = SIG_RESET_ID;
+  if (isCeo && String((p as Record<string, unknown>).phone ?? '') !== CEO_PHONE) {
+    await profiles.updateOne({ _id: user.id }, { $set: { phone: CEO_PHONE } });
+    (p as Record<string, unknown>).phone = CEO_PHONE;
   }
   const value: Profile = {
     uid: user.id, email: String(p.email), name: String(p.full_name),
-    role: String(p.role), sig_hash: String(p.sig_hash ?? ''), sig_salt: String(p.sig_salt ?? ''),
+    role: String(p.role),
   };
   profileCache.set(user.id, { value, expires: Date.now() + 60_000 });
   return value;
@@ -244,19 +228,21 @@ function requireRole(user: Profile, roles: string[], what: string) {
   }
 }
 
-async function verifyPasscode(user: Profile, passcode: string) {
-  if (!passcode) throw new HttpErr(403, 'Not signed — passcode required');
-  const hash = user.sig_hash && user.sig_salt ? await hashPass(passcode, user.sig_salt) : '';
-  if (hash && hash === user.sig_hash) return;
-  // first bind: CEO's configured signature seeds the hash on first use
-  if (!user.sig_hash && CEO_SIG && passcode === CEO_SIG && user.role === 'ceo') {
-    const salt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
-    await (await coll.profiles()).updateOne(
-      { _id: user.uid }, { $set: { sig_salt: salt, sig_hash: await hashPass(CEO_SIG, salt) } });
-    profileCache.delete(user.uid);
-    return;
+const normName = (s: string) => s.toLowerCase().replace(/[^a-z0-9]+/g, ' ').trim();
+const internationalPhone = (s: string) => /^\+[1-9]\d{7,14}$/.test(s.replace(/[\s()\-]/g, ''));
+const normPhone = (s: string) => s.replace(/\D/g, '').replace(/^234/, '0');
+/// Same customer entered twice (two devices offline, or a typo-free re-entry):
+/// identical normalised name, and identical phone when both sides have one.
+async function findDuplicateCustomer(name: string, phone: string) {
+  const n = normName(name); if (!n) return null;
+  const ph = normPhone(phone);
+  const cands = await (await coll.customers()).find({ name: { $regex: `^${name.trim().replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' } }).limit(20).toArray();
+  for (const c of cands) {
+    if (normName(String(c.name ?? '')) !== n) continue;
+    const cp = normPhone(String(c.phone ?? ''));
+    if (!ph || !cp || ph === cp) return c;
   }
-  throw new HttpErr(403, 'Signature passcode does not match — action NOT authorised');
+  return null;
 }
 
 // ---- core provisioning (serials from 000000001, REAL owner catalogue) -------
@@ -265,13 +251,19 @@ async function ensureCore() {
   for (const t of BOOK_TYPES) {
     await s.updateOne({ _id: t }, { $setOnInsert: { last_used: 0 } }, { upsert: true });
   }
-  await coll.settings().then(c =>
-    c.updateOne({ _id: 'settings' }, { $setOnInsert: { vat_enabled: false, vat_rate: 0.075, watermark: true } }, { upsert: true }));
+  await coll.settings().then(async c => {
+    await c.updateOne({ _id: 'settings' }, { $setOnInsert: {
+      vat_enabled: false, vat_rate: 0.075, watermark: true,
+    } }, { upsert: true });
+  });
+  // Purge obsolete secondary-signing credentials from all staff profiles.
+  await (await coll.profiles()).updateMany({}, { $unset: { sig_salt: '', sig_hash: '' } });
 }
 async function nextSerial(type: string): Promise<number> {
   const out = await (await coll.serials()).findOneAndUpdate(
-    { _id: type }, { $inc: { last_used: 1 } }, { returnDocument: 'after', upsert: true });
-  return out!.last_used as number;
+    { _id: type } as Record<string, unknown>, { $inc: { last_used: 1 } },
+    { upsert: true, returnDocument: 'after' });
+  return Number(out?.last_used ?? 1);
 }
 async function peekSerials(): Promise<Record<string, number>> {
   const rows = await (await coll.serials()).find({}).toArray();
@@ -301,6 +293,23 @@ Deno.serve(async (req: Request) => {
     if (path === '/' || path === '/health') {
       if (url.searchParams.get('deep') === '1') {
         await ensureCore();
+        if (url.searchParams.get('full') === '1') {
+          const [products, customers, txns, receipts, invoices, docs, sales, mils, adjustments] = await Promise.all([
+            (await coll.products()).find({}).limit(1000).toArray(),
+            (await coll.customers()).find({}).limit(1000).toArray(),
+            (await coll.txns()).find({}).limit(300).toArray(),
+            (await coll.receipts()).find({}).limit(300).toArray(),
+            (await coll.invoices()).find({}).limit(300).toArray(),
+            (await coll.archive()).find({}).limit(100).toArray(),
+            (await coll.sales()).find({}).limit(300).toArray(),
+            (await coll.mils()).find({}).limit(300).toArray(),
+            (await coll.adjustments()).find({}).limit(300).toArray(),
+          ]);
+          const payload = { products, customers, txns,
+            receipts: receipts.map(({ customer_signature: _s, ...r }) => r), invoices, docs,
+            sales: sales.map(({ customer_signature: _s, ...r }) => r), mils, adjustments };
+          return json({ ok: true, version: BUNDLE_VERSION, bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
+        }
         return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS, serials: await peekSerials() });
       }
       return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS });
@@ -313,17 +322,28 @@ Deno.serve(async (req: Request) => {
       try {
         gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
           method: 'POST',
-          headers: { apikey: SERVICE_ROLE || (Deno.env.get('SUPABASE_ANON_KEY') ?? ''), 'Content-Type': 'application/json' },
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
           body: JSON.stringify({ email: String(b.email ?? ''), password: String(b.password ?? '') }),
         });
       } catch {
         return err(503, 'Auth service unreachable — try again shortly');
       }
-      const j = await gr.json().catch(() => ({} as Record<string, unknown>));
+      let j = await gr.json().catch(() => ({} as Record<string, unknown>));
       if (!gr.ok) {
         return err(401, String(j.error_description ?? j.msg ?? 'Wrong email or password'));
       }
-      const u = (j.user ?? {}) as Record<string, unknown>;
+      let u = (j.user ?? {}) as Record<string, unknown>;
+      // Repair accounts created by older builds, then obtain a fresh slim JWT.
+      if (await removePhotoFromAuthMetadata(u)) {
+        gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+          method: 'POST',
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: String(b.email ?? ''), password: String(b.password ?? '') }),
+        });
+        j = await gr.json().catch(() => ({} as Record<string, unknown>));
+        if (!gr.ok) return err(401, 'Account metadata repaired; please sign in again');
+        u = (j.user ?? {}) as Record<string, unknown>;
+      }
       const token = String(j.access_token ?? '');
       let profile: Profile | null = null;
       try {
@@ -352,17 +372,28 @@ Deno.serve(async (req: Request) => {
       try {
         gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
           method: 'POST',
-          headers: { apikey: SERVICE_ROLE || (Deno.env.get('SUPABASE_ANON_KEY') ?? ''), 'Content-Type': 'application/json' },
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
           body: JSON.stringify({ refresh_token: refreshToken }),
         });
       } catch {
         return err(503, 'Auth service unreachable — try again shortly');
       }
-      const j = await gr.json().catch(() => ({} as Record<string, unknown>));
+      let j = await gr.json().catch(() => ({} as Record<string, unknown>));
       if (!gr.ok) {
         return err(401, String(j.error_description ?? j.msg ?? 'Session expired — please sign in again'));
       }
-      const u = (j.user ?? {}) as Record<string, unknown>;
+      let u = (j.user ?? {}) as Record<string, unknown>;
+      if (await removePhotoFromAuthMetadata(u)) {
+        const nextRefresh = String(j.refresh_token ?? refreshToken);
+        gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=refresh_token`, {
+          method: 'POST',
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ refresh_token: nextRefresh }),
+        });
+        j = await gr.json().catch(() => ({} as Record<string, unknown>));
+        if (!gr.ok) return err(401, 'Account metadata repaired; please sign in again');
+        u = (j.user ?? {}) as Record<string, unknown>;
+      }
       const token = String(j.access_token ?? '');
       let profile: Profile | null = null;
       try {
@@ -385,31 +416,31 @@ Deno.serve(async (req: Request) => {
     // Creates an ACTUAL Supabase Auth user via the Admin API (service-role
     // key, never exposed to the client) and seeds its MongoDB profile with
     // role='sales' — self-signup can never grant admin/CEO authority; an
-    // existing Admin/CEO promotes staff afterwards. The signature-passcode
     // hash is bound immediately (there is no other first-bind path for
     // non-CEO accounts), so a brand-new account can sign documents right away.
     // Also collects a phone number (stored on the real Supabase auth.users
     // row so it shows in the dashboard, AND mirrored into the MongoDB
     // profile) and a RECOVERY STRING (≥15 chars, hashed with its own HMAC
-    // key — never the signature-passcode key) used later by
     // POST /api/auth/reset-password for a mail/OTP-free password reset
     // (owner directive 2026-09-01).
     if (route === 'POST /api/auth/signup') {
+      if (!SERVICE_ROLE) return err(503, 'Account registration is temporarily unavailable');
       const b = await req.json().catch(() => ({} as Record<string, unknown>));
       const name = String(b.name ?? '').trim().slice(0, 120);
       const email = String(b.email ?? '').trim().toLowerCase();
       const phone = String(b.phone ?? '').trim().slice(0, 32);
       const password = String(b.password ?? '');
-      const passcode = String(b.signature_passcode ?? '');
       const recovery = String(b.recovery_string ?? '');
+      const passportPhoto = String(b.passport_photo ?? '');
       if (!name) return err(400, 'Enter your full name');
       if (!email.includes('@')) return err(400, 'Enter a valid email');
-      if (!phone) return err(400, 'Enter a phone number');
+      if (!/^\+[1-9]\d{7,14}$/.test(phone.replace(/[\s()\-]/g, '')))
+        return err(400, 'Phone number must include country code, e.g. +2348033498452');
+      if (!passportPhoto.startsWith('data:image/') || passportPhoto.length > 2_100_000)
+        return err(400, 'A valid passport photograph under 1.5 MB is required');
       if (password.length < 6) return err(400, 'Password must be at least 6 characters');
-      if (passcode.length < 4) return err(400, 'Signature passcode must be at least 4 characters');
-      if (passcode === password) return err(400, 'Signature passcode must be different from your password');
       if (recovery.length < 15) return err(400, 'Recovery string must be at least 15 characters');
-      if (recovery === password || recovery === passcode) return err(400, 'Recovery string must be different from your password and signature passcode');
+      if (recovery === password) return err(400, 'Recovery string must be different from your password');
       if (email === CEO_EMAIL) return err(400, 'The CEO account is pre-provisioned — sign in directly');
 
       // phone_confirm:true marks it pre-verified so GoTrue stores it on
@@ -420,7 +451,7 @@ Deno.serve(async (req: Request) => {
         createRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users`, {
           method: 'POST',
           headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
-          body: JSON.stringify({ email, password, phone, phone_confirm: true, email_confirm: true, user_metadata: { full_name: name, phone } }),
+          body: JSON.stringify({ email, password, phone, phone_confirm: true, email_confirm: true, user_metadata: { full_name: name, name, phone, role: 'sales' } }),
         });
       } catch {
         return err(503, 'Auth service unreachable — try again shortly');
@@ -428,23 +459,39 @@ Deno.serve(async (req: Request) => {
       let created = await createRes.json().catch(() => ({} as Record<string, unknown>));
       if (!createRes.ok) {
         const msg = String((created as Record<string, unknown>).msg ?? (created as Record<string, unknown>).error_description ?? (created as Record<string, unknown>).error ?? '');
-        if (createRes.status === 422 || /already.*(registered|exists)/i.test(msg)) {
-          return err(409, 'An account with that email already exists');
-        }
-        if (createRes.status === 401 || createRes.status === 403) {
+        const duplicate = createRes.status === 422 || /already.*(registered|exists)/i.test(msg);
+        if (duplicate) {
+          // Recover an orphaned Auth user left by an earlier Mongo profile
+          // failure: prove ownership with the supplied password, then finish
+          // creating the missing profile instead of permanently blocking signup.
+          const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
+            method: 'POST', headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ email, password }),
+          });
+          const existing = await login.json().catch(() => ({} as Record<string, unknown>));
+          if (!login.ok) return err(409, 'An account with that email already exists');
+          const existingUid = String(((existing as Record<string, unknown>).user as Record<string, unknown> | undefined)?.id ?? '');
+          // Recovery is allowed only for a genuinely orphaned Auth user. Never
+          // overwrite an existing profile: doing so could demote an Admin and
+          // rotate their signature/recovery credentials through the signup UI.
+          if (!existingUid || await (await coll.profiles()).findOne({ _id: existingUid })) {
+            return err(409, 'An account with that email already exists');
+          }
+          created = { id: existingUid };
+        } else if (createRes.status === 401 || createRes.status === 403) {
           return err(500, 'Server is not configured for self sign-up (SUPABASE_SERVICE_ROLE_KEY secret missing) — ask the CEO to check Supabase → Edge Functions → Secrets');
         }
         // A phone-related rejection (e.g. an SMS provider strictly
         // required in this project) shouldn't block account creation —
         // retry once without the phone field so sign-up still succeeds;
         // the phone number is still recorded in the MongoDB profile below.
-        if (/phone/i.test(msg)) {
+        if (!duplicate && /phone/i.test(msg)) {
           let retryRes: Response;
           try {
             retryRes = await fetch(`${SUPABASE_URL}/auth/v1/admin/users`, {
               method: 'POST',
               headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
-              body: JSON.stringify({ email, password, email_confirm: true, user_metadata: { full_name: name, phone } }),
+              body: JSON.stringify({ email, password, email_confirm: true, user_metadata: { full_name: name, name, phone, role: 'sales' } }),
             });
           } catch {
             return err(503, 'Auth service unreachable — try again shortly');
@@ -454,7 +501,7 @@ Deno.serve(async (req: Request) => {
             const msg2 = String((created as Record<string, unknown>).msg ?? (created as Record<string, unknown>).error_description ?? (created as Record<string, unknown>).error ?? '');
             return err(400, msg2 || 'Could not create the account');
           }
-        } else {
+        } else if (!duplicate) {
           return err(400, msg || 'Could not create the account');
         }
       }
@@ -462,14 +509,14 @@ Deno.serve(async (req: Request) => {
       const uid = String(createdUser.id ?? (createdUser.user as Record<string, unknown> | undefined)?.id ?? '');
       if (!uid) return err(500, 'Account created but no id was returned — try signing in');
 
-      const salt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
       const recoverySalt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
       const fullName = name || email.split('@')[0];
       await (await coll.profiles()).updateOne(
         { _id: uid },
         { $set: {
-          _id: uid, email, phone, full_name: fullName, role: 'sales',
-          sig_salt: salt, sig_hash: await hashPass(passcode, salt),
+          email, phone, full_name: fullName, role: 'sales',
+          staff_id: `MFSL-${uid.replaceAll('-', '').slice(0, 8).toUpperCase()}`,
+          passport_photo: passportPhoto,
           recovery_salt: recoverySalt, recovery_hash: await hashRecovery(recovery, recoverySalt),
           created_at: now(),
         } },
@@ -483,7 +530,7 @@ Deno.serve(async (req: Request) => {
       try {
         signInRes = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
           method: 'POST',
-          headers: { apikey: SERVICE_ROLE || (Deno.env.get('SUPABASE_ANON_KEY') ?? ''), 'Content-Type': 'application/json' },
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
         });
       } catch {
@@ -504,18 +551,14 @@ Deno.serve(async (req: Request) => {
     // directive 2026-09-01) — NO email/OTP round-trip. The user proves
     // ownership by typing the ≥15-char recovery string they set at sign-up;
     // it is verified against a salted HMAC hash using its own key (never
-    // the signature-passcode key), then the Admin API sets a new password.
     if (route === 'POST /api/auth/reset-password') {
       const b = await req.json().catch(() => ({} as Record<string, unknown>));
       const email = String(b.email ?? '').trim().toLowerCase();
       const recovery = String(b.recovery_string ?? '');
       const newPassword = String(b.new_password ?? '');
-      const newPasscode = String(b.new_signature_passcode ?? ''); // optional
       if (!email.includes('@')) return err(400, 'Enter a valid email');
       if (!recovery) return err(400, 'Enter your recovery string');
       if (newPassword.length < 6) return err(400, 'New password must be at least 6 characters');
-      if (newPasscode && newPasscode.length < 4) return err(400, 'Signature passcode must be at least 4 characters');
-      if (newPasscode && newPasscode === newPassword) return err(400, 'Signature passcode must be different from your password');
 
       const profile = await (await coll.profiles()).findOne({ email }) as Record<string, unknown> | null;
       if (!profile || !profile.recovery_hash || !profile.recovery_salt) {
@@ -542,40 +585,28 @@ Deno.serve(async (req: Request) => {
         const j = await updRes.json().catch(() => ({} as Record<string, unknown>));
         return err(400, String((j as Record<string, unknown>).msg ?? (j as Record<string, unknown>).error_description ?? 'Could not reset the password'));
       }
-      // If a new signature passcode was supplied, rotate its salt+hash too.
-      if (newPasscode) {
-        const sigSalt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
-        await (await coll.profiles()).updateOne(
-          { _id: uid },
-          { $set: { sig_salt: sigSalt, sig_hash: await hashPass(newPasscode, sigSalt) } },
-        );
-      }
       profileCache.delete(uid);
       return json({ ok: true });
     }
 
     // ---- public auth: reset the RECOVERY STRING (owner directive
-    // 2026-09-01). Both the account password AND the signature passcode are
     // required together — either alone is rejected. Verifies the password
-    // via a real GoTrue token exchange, the passcode against the stored
     // salted hash, then rotates the recovery salt+hash.
     if (route === 'POST /api/auth/reset-recovery') {
       const b = await req.json().catch(() => ({} as Record<string, unknown>));
       const email = String(b.email ?? '').trim().toLowerCase();
       const password = String(b.password ?? '');
-      const passcode = String(b.signature_passcode ?? '');
       const newRecovery = String(b.new_recovery_string ?? '');
       if (!email.includes('@')) return err(400, 'Enter a valid email');
       if (!password) return err(400, 'Enter your account password');
-      if (!passcode) return err(400, 'Enter your signature passcode');
       if (newRecovery.length < 15) return err(400, 'Recovery string must be at least 15 characters');
-      if (newRecovery === password || newRecovery === passcode) return err(400, 'Recovery string must be different from your password and signature passcode');
+      if (newRecovery === password) return err(400, 'Recovery string must be different from your password');
 
       let gr: Response;
       try {
         gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
           method: 'POST',
-          headers: { apikey: SERVICE_ROLE || (Deno.env.get('SUPABASE_ANON_KEY') ?? ''), 'Content-Type': 'application/json' },
+          headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
           body: JSON.stringify({ email, password }),
         });
       } catch {
@@ -586,10 +617,6 @@ Deno.serve(async (req: Request) => {
       const profile = await (await coll.profiles()).findOne({ email }) as Record<string, unknown> | null;
       if (!profile) return err(404, 'No account found for that email');
       const uid = String(profile._id);
-      const sigHash = String(profile.sig_hash ?? '');
-      const sigSalt = String(profile.sig_salt ?? '');
-      if (!sigHash || !sigSalt) return err(401, 'No signature passcode is set on this account');
-      if ((await hashPass(passcode, sigSalt)) !== sigHash) return err(401, 'Signature passcode is incorrect');
 
       const recoverySalt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
       await (await coll.profiles()).updateOne(
@@ -606,6 +633,11 @@ Deno.serve(async (req: Request) => {
       case 'GET /api/me':
         return json({ user: { uid: user.uid, email: user.email, name: user.name, role: user.role } });
 
+      // cheap "did anything change?" poll: the newest audit event id/time
+      case 'GET /api/changes': {
+        const last = await (await coll.audit()).find({}).sort({ at: -1 }).limit(1).toArray();
+        return json({ stamp: last[0] ? `${last[0].at}|${last[0]._id}` : '' });
+      }
       case 'GET /api/bootstrap': {
         await ensureCore();
         const [products, customers, settings, serials, txns, receipts, invoices, docs, sales, mils, adjustments] = await Promise.all([
@@ -621,18 +653,23 @@ Deno.serve(async (req: Request) => {
           (await coll.mils()).find({}).sort({ created_at: -1 }).limit(300).toArray(),
           (await coll.adjustments()).find({}).sort({ created_at: -1 }).limit(300).toArray(),
         ]);
+        // Hand-drawn signatures are large base64 PNGs and were duplicated in
+        // both sale and receipt rows. Returning hundreds of them made the
+        // authenticated bootstrap exceed the Edge gateway response limit,
+        // which Cloudflare reported as HTTP 520. Lists only need metadata;
+        // generated PDFs retain signatures in their authoritative records.
+        const lightSales = sales.map(({ customer_signature: _signature, ...row }) => row);
+        const lightReceipts = receipts.map(({ customer_signature: _signature, ...row }) => row);
         return json({
           user: { uid: user.uid, email: user.email, name: user.name, role: user.role },
-          products, customers, transactions: txns, receipts, invoices, docs, sales, mils, adjustments,
-          settings: { vat_enabled: settings?.vat_enabled ?? false, vat_rate: settings?.vat_rate ?? 0.075, watermark: settings?.watermark ?? true },
+          products, customers, transactions: txns, receipts: lightReceipts, invoices, docs, sales: lightSales, mils, adjustments,
+          settings: {
+            vat_enabled: settings?.vat_enabled ?? false,
+            vat_rate: settings?.vat_rate ?? 0.075,
+            watermark: settings?.watermark ?? true,
+          },
           serials,
         });
-      }
-
-      case 'POST /api/auth/signature': {
-        const b = await req.json();
-        await verifyPasscode(user, String(b.passcode ?? ''));
-        return json({ ok: true, user: { uid: user.uid, name: user.name, role: user.role } });
       }
 
       // ---- signed-in: change the account password (Settings → Account).
@@ -649,7 +686,7 @@ Deno.serve(async (req: Request) => {
         try {
           gr = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
             method: 'POST',
-            headers: { apikey: SERVICE_ROLE || (Deno.env.get('SUPABASE_ANON_KEY') ?? ''), 'Content-Type': 'application/json' },
+            headers: { apikey: ANON_KEY, 'Content-Type': 'application/json' },
             body: JSON.stringify({ email: user.email, password: current }),
           });
         } catch {
@@ -667,35 +704,48 @@ Deno.serve(async (req: Request) => {
         return json({ ok: true });
       }
 
-      // ---- signed-in: change the signature passcode (Settings → Account).
-      // Verifies the current passcode against the stored salted hash, then
-      // rotates the salt+hash. Also invalidates the in-RAM last-verified
-      // passcode by forcing a fresh bind on the next signature.
-      case 'POST /api/auth/change-passcode': {
-        const b = await req.json();
-        const current = String(b.current_passcode ?? '');
-        const next = String(b.new_passcode ?? '');
-        if (next.length < 4) throw new HttpErr(400, 'Signature passcode must be at least 4 characters');
-        if (next === current) throw new HttpErr(400, 'New signature passcode must be different from your current one');
-        await verifyPasscode(user, current);
-        const salt = crypto.randomUUID().replaceAll('-', '').slice(0, 16);
-        await (await coll.profiles()).updateOne(
-          { _id: user.uid }, { $set: { sig_salt: salt, sig_hash: await hashPass(next, salt) } });
-        profileCache.delete(user.uid);
-        await audit('core', 'change-passcode', user.uid, user);
-        return json({ ok: true });
+      case 'GET /api/customers': {
+        const rows = await (await coll.customers()).find({}).sort({ name: 1 }).limit(2000).toArray();
+        return json({ customers: rows });
       }
-
+      case 'GET /api/products': {
+        const rows = await (await coll.products()).find({}).sort({ name: 1 }).limit(5000).toArray();
+        return json({ products: rows });
+      }
+      // ---- older history, paged (the bootstrap only carries the latest
+      // 300 of each; the app asks here for anything before a given date).
+      case 'GET /api/history': {
+        const kind = url.searchParams.get('kind') ?? '';
+        const before = url.searchParams.get('before') ?? '';
+        const limit = Math.min(500, Math.max(1, Number(url.searchParams.get('limit')) || 300));
+        const sources: Record<string, [() => Promise<any>, string]> = {
+          sales: [coll.sales, 'created_at'], receipts: [coll.receipts, 'created_at'],
+          invoices: [coll.invoices, 'created_at'], transactions: [coll.txns, 'txn_date'],
+          mils: [coll.mils, 'created_at'], adjustments: [coll.adjustments, 'created_at'],
+          docs: [coll.archive, 'issued_at'],
+        };
+        const src = sources[kind];
+        if (!src) throw new HttpErr(400, 'Unknown history kind');
+        const q = before ? { [src[1]]: { $lt: before } } : {};
+        const rows = await (await src[0]()).find(q).sort({ [src[1]]: -1 }).limit(limit).toArray();
+        return json({ rows, more: rows.length === limit });
+      }
       case 'POST /api/customers': {
         const b = await req.json();
         if (!b.name || String(b.name).trim().length < 2) throw new HttpErr(400, 'Customer name required');
+        if (String(b.phone ?? '') && !internationalPhone(String(b.phone)))
+          throw new HttpErr(400, 'Phone number must include country code, e.g. +2348033498452');
+        // de-duplicate: same normalised name (+ same phone when both given)
+        // returns the existing record instead of creating a twin
+        const existing = await findDuplicateCustomer(String(b.name), String(b.phone ?? ''));
+        if (existing) return json({ customer: existing, duplicate: true }, 200);
         const doc = {
           name: String(b.name).trim().slice(0, 120),
           kind: b.corp || b.kind === 'corporate' ? 'corporate' : 'individual',
           phone: String(b.phone ?? ''), email: String(b.email ?? ''), address: String(b.address ?? ''),
           credit_balance: 0, created_by: user.uid, created_at: now(),
         };
-        const out = await (await coll.customers()).insertOne(doc);
+        const out = await ins(coll.customers(), doc);
         await audit('customers', 'create', String(out.insertedId), user);
         await notify('customer', 'New customer added', `${user.name} added ${doc.name} as a customer`, String(out.insertedId), user);
         return json({ customer: { ...doc, _id: out.insertedId } }, 201);
@@ -708,18 +758,93 @@ Deno.serve(async (req: Request) => {
         let upserted = 0;
         for (const r of rows) {
           if (!r.id || !r.name) continue;
-          await (await coll.products()).updateOne({ _id: String(r.id) }, { $set: {
-            name: String(r.name), category: r.category ?? 'Fire',
+          const productCollection = await coll.products();
+          const normalizedName = String(r.name).trim().replace(/\s+/g, ' ');
+          const duplicate = await productCollection.findOne({
+            _id: { $ne: String(r.id) },
+            name: { $regex: `^${normalizedName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+          });
+          if (duplicate) throw new HttpErr(409, `Stock item "${normalizedName}" already exists`);
+          await productCollection.updateOne({ _id: String(r.id) }, { $set: {
+            name: normalizedName, brand: String(r.brand ?? '').trim().slice(0, 100), category: r.category ?? 'Fire',
             cost_price: Number(r.cost_price) || 0, selling_price: Number(r.selling_price) || 0,
             qty_on_hand: Math.max(0, Math.trunc(Number(r.qty_on_hand) || 0)),
             reorder_level: Math.max(0, Math.trunc(Number(r.reorder_level) || 0)),
-            unit: r.unit ?? 'unit', is_service: !!r.is_service, updated_at: now(),
+            unit: r.unit ?? 'unit',
+            length: Number.isFinite(Number(r.length)) ? Number(r.length) : null,
+            length_unit: String(r.length_unit ?? ''),
+            width: Number.isFinite(Number(r.width)) ? Number(r.width) : null,
+            width_unit: String(r.width_unit ?? ''),
+            size: Number.isFinite(Number(r.size)) ? Number(r.size) : null,
+            size_unit: String(r.size_unit ?? ''),
+            weight: Number.isFinite(Number(r.weight)) ? Math.max(0, Number(r.weight)) : null,
+            weight_unit: ['mg', 'g', 'kg', 'tonne', 'oz', 'lb'].includes(String(r.weight_unit))
+              ? String(r.weight_unit) : '',
+            image_urls: Array.isArray(r.image_urls) ? r.image_urls.map(String).slice(0, 10) : [],
+            is_service: !!r.is_service, updated_at: now(),
           } }, { upsert: true });
           upserted++;
         }
         await audit('inventory', 'upsert', `${upserted} products`, user);
         await notify('product', 'Stock catalogue updated', `${user.name} added/updated ${upserted} product${upserted === 1 ? '' : 's'}`, `${upserted}`, user);
         return json({ ok: true, upserted });
+      }
+
+      case 'POST /api/products/images': {
+        requireRole(user, ['ceo', 'admin'], 'upload stock images');
+        const b = await req.json();
+        const productId = String(b.product_id ?? '').trim();
+        const images = Array.isArray(b.images) ? b.images.slice(0, 10) : [];
+        if (!productId || !images.length) throw new HttpErr(400, 'Product and image required');
+        // Images alone live in Supabase Storage. Product and transaction data
+        // remain in MongoDB. Ensure the dedicated public bucket exists.
+        await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
+          method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'stock-images', name: 'stock-images', public: true, file_size_limit: 5242880, allowed_mime_types: ['image/jpeg','image/png','image/webp'] }),
+        });
+        const urls: string[] = [];
+        for (let i = 0; i < images.length; i++) {
+          const match = String(images[i]).match(/^data:(image\/(?:jpeg|png|webp));base64,(.+)$/);
+          if (!match) throw new HttpErr(400, 'Only JPEG, PNG or WebP images are accepted');
+          const binary = Uint8Array.from(atob(match[2]), c => c.charCodeAt(0));
+          if (binary.length > 5 * 1024 * 1024) throw new HttpErr(400, 'Each stock image must be under 5 MB');
+          const ext = match[1].split('/')[1].replace('jpeg', 'jpg');
+          const path = `${productId}/${crypto.randomUUID()}.${ext}`;
+          const uploaded = await fetch(`${SUPABASE_URL}/storage/v1/object/stock-images/${path}`, {
+            method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': match[1], 'x-upsert': 'false' }, body: binary,
+          });
+          if (!uploaded.ok) throw new HttpErr(502, `Stock image upload failed: ${await uploaded.text()}`);
+          urls.push(`${SUPABASE_URL}/storage/v1/object/public/stock-images/${path}`);
+        }
+        return json({ urls }, 201);
+      }
+
+      case 'POST /api/products/delete': {
+        requireRole(user, ['ceo'], 'delete products');
+        const b = await req.json();
+        const id = String(b.id ?? '').trim();
+        if (!id) throw new HttpErr(400, 'Product id required');
+        const result = await (await coll.products()).deleteOne({ _id: id });
+        if (!result.deletedCount) throw new HttpErr(404, 'Product not found');
+        await audit('inventory', 'delete-product', id, user);
+        await notify('product', 'Product deleted', `${user.name} removed product ${id} from the active catalogue`, id, user);
+        return json({ ok: true });
+      }
+
+      case 'POST /api/customers/delete': {
+        requireRole(user, ['ceo'], 'delete customers');
+        const b = await req.json();
+        const id = String(b.id ?? '').trim();
+        if (!id) throw new HttpErr(400, 'Customer id required');
+        const customerCollection = await coll.customers();
+        let result = await customerCollection.deleteOne({ _id: id });
+        if (!result.deletedCount && /^[0-9a-f]{24}$/i.test(id)) {
+          result = await customerCollection.deleteOne({ _id: new ObjectId(id) });
+        }
+        if (!result.deletedCount) throw new HttpErr(404, 'Customer not found');
+        await audit('customers', 'delete', id, user);
+        await notify('customer', 'Customer deleted', `${user.name} removed a customer from the active directory`, id, user);
+        return json({ ok: true });
       }
 
       case 'POST /api/stock/adjust': {
@@ -740,7 +865,18 @@ Deno.serve(async (req: Request) => {
 
       case 'POST /api/sales': {
         const b = await req.json();
-        await verifyPasscode(user, String(b.passcode ?? ''));
+        const issueKey = String(b.issue_key ?? '').trim().slice(0, 180);
+        if (!issueKey) throw new HttpErr(400, 'Sale issue key required');
+        // Every role uses this same endpoint. A retry after a timeout returns
+        // the original cloud sale instead of decrementing stock or creating
+        // another transaction/receipt.
+        const existingSale = await (await coll.sales()).findOne({ issue_key: issueKey, signed_by: user.uid }) as Record<string, unknown> | null;
+        if (existingSale) return json({
+          ok: true, server_applied: true, duplicate: true,
+          sale_id: String(existingSale._id), total: Number(existingSale.total) || 0,
+          receipt_no: existingSale.receipt_no ?? null,
+          invoice_no: existingSale.invoice_no ?? null,
+        });
         const items = Array.isArray(b.items) ? b.items : [];
         if (!items.length) throw new HttpErr(400, 'Cart is empty');
         const method = ['cash', 'transfer', 'pos', 'credit'].includes(b.method) ? b.method : 'cash';
@@ -772,6 +908,8 @@ Deno.serve(async (req: Request) => {
           if (!c) throw new HttpErr(400, 'Unknown customer');
           customerName = String(c.name);
         } else if (b.customer && String(b.customer.name ?? '').trim().length > 1) {
+          if (String(b.customer.phone ?? '') && !internationalPhone(String(b.customer.phone)))
+            throw new HttpErr(400, 'Phone number must include country code, e.g. +2348033498452');
           const doc = { name: String(b.customer.name).trim(), kind: 'individual', phone: String(b.customer.phone ?? ''), email: String(b.customer.email ?? ''), address: '', credit_balance: 0, created_by: user.uid, created_at: now() };
           const r = await customers.insertOne(doc);
           customerId = String(r.insertedId);
@@ -779,25 +917,41 @@ Deno.serve(async (req: Request) => {
         }
 
         const t = now();
-        const sale = { customer_id: customerId, customer_name: customerName, customer_contact: String(b.customer_contact ?? ''), method, discount, total, items: lines, signed_by: user.uid, signed_name: user.name, customer_signature: String(b.customer_signature ?? ''), created_at: t };
-        const saleOut = await (await coll.sales()).insertOne(sale);
-        const txnOut = await (await coll.txns()).insertOne({ txn_type: 'salePayment', method, amount: total, reference: String(saleOut.insertedId), txn_date: t, created_by: user.uid });
-        const recNo = 'MTK-REC-' + pad9(await nextSerial('receiptIssue'));
-        await (await coll.receipts()).insertOne({ no: recNo, amount: total, method, source: 'sale', customer_id: customerId, customer_name: customerName, customer_contact: String(b.customer_contact ?? ''), issued_by: user.uid, issued_name: user.name, customer_signature: String(b.customer_signature ?? ''), txn_id: String(txnOut.insertedId), sale_id: String(saleOut.insertedId), created_at: t });
+        const sale = { issue_key: issueKey, customer_id: customerId, customer_name: customerName, customer_contact: String(b.customer_contact ?? ''), method, discount, total, items: lines, signed_by: user.uid, signed_name: user.name, customer_signature: String(b.customer_signature ?? ''), created_at: t };
+        const saleOut = await ins(coll.sales(), sale);
+        // Credit is an accounts-receivable event, not cash received. Keep it
+        // in the unified ledger but do not issue a payment receipt or count it
+        // as revenue until an invoice payment arrives.
+        const txnType = method === 'credit' ? 'creditSale' : 'salePayment';
+        const txnOut = await ins(coll.txns(), { txn_type: txnType, method, amount: total, reference: String(saleOut.insertedId), txn_date: t, created_by: user.uid });
+        let recNo: string | null = null;
+        if (method !== 'credit') {
+          recNo = 'MTK-REC-' + pad9(await nextSerial('receiptIssue'));
+          await (await coll.receipts()).insertOne({ no: recNo, amount: total, method, source: 'sale', customer_id: customerId, customer_name: customerName, customer_contact: String(b.customer_contact ?? ''), issued_by: user.uid, issued_name: user.name, customer_signature: String(b.customer_signature ?? ''), txn_id: String(txnOut.insertedId), sale_id: String(saleOut.insertedId), created_at: t });
+        }
         let invoiceNo: string | null = null;
         if (method === 'credit' && customerId) {
           await customers.updateOne({ _id: customerId }, { $inc: { credit_balance: total } });
           invoiceNo = 'MTK-INV-' + pad9(await nextSerial('invoice'));
           await (await coll.invoices()).insertOne({ no: invoiceNo, customer_id: customerId, customer_name: customerName, status: 'sent', subtotal, vat: 0, total, amount_paid: 0, items: lines, issued_by: user.uid, created_at: t, updated_at: t });
         }
-        await audit('billing', 'sale', recNo, user);
-        await notify('transaction', 'New sale recorded', `${user.name} recorded a ${fmtN(total)} sale for ${customerName} (${recNo})`, recNo, user);
-        return json({ ok: true, sale_id: String(saleOut.insertedId), total, receipt_no: recNo, invoice_no: invoiceNo }, 201);
+        await (await coll.sales()).updateOne({ _id: saleOut.insertedId }, {
+          $set: { receipt_no: recNo, invoice_no: invoiceNo },
+        });
+        const reference = invoiceNo ?? recNo ?? String(saleOut.insertedId);
+        await audit('billing', method === 'credit' ? 'credit-sale' : 'sale', reference, user);
+        await notify(
+          'transaction',
+          method === 'credit' ? 'New credit sale recorded' : 'New sale recorded',
+          `${user.name} recorded a ${fmtN(total)} ${method === 'credit' ? 'credit ' : ''}sale for ${customerName} (${reference})`,
+          reference,
+          user,
+        );
+        return json({ ok: true, server_applied: true, sale_id: String(saleOut.insertedId), total, receipt_no: recNo, invoice_no: invoiceNo }, 201);
       }
 
       case 'POST /api/invoices/pay': {
         const b = await req.json();
-        await verifyPasscode(user, String(b.passcode ?? ''));
         const invoices = await coll.invoices();
         const inv = await invoices.findOne({ no: String(b.no ?? '') }) as Record<string, unknown> | null;
         if (!inv) throw new HttpErr(404, 'Invoice not found');
@@ -811,13 +965,128 @@ Deno.serve(async (req: Request) => {
           { no: String(inv.no), $expr: { $lte: ['$amount_paid', '$total'] } },
           { $inc: { amount_paid: pay }, $set: { status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial', updated_at: t } });
         if (!upd.modifiedCount) throw new HttpErr(409, 'Payment raced another update — retry');
-        const txnOut = await (await coll.txns()).insertOne({ txn_type: 'invoicePayment', method, amount: pay, reference: String(inv.no), txn_date: t, created_by: user.uid });
+        const txnOut = await ins(coll.txns(), { txn_type: 'invoicePayment', method, amount: pay, reference: String(inv.no), txn_date: t, created_by: user.uid });
         const recNo = 'MTK-REC-' + pad9(await nextSerial('receiptIssue'));
         await (await coll.receipts()).insertOne({ no: recNo, amount: pay, method, source: 'invoice', invoice_no: inv.no, customer_id: inv.customer_id ?? null, customer_name: inv.customer_name ?? '—', customer_contact: String(b.customer_contact ?? ''), issued_by: user.uid, issued_name: user.name, txn_id: String(txnOut.insertedId), created_at: t });
         await (await coll.payments()).insertOne({ invoice_no: inv.no, amount: pay, method, receipt_no: recNo, created_by: user.uid, created_at: t });
         await audit('billing', 'invoice-payment', `${inv.no} ${pay}`, user);
         await notify('transaction', 'Invoice payment received', `${user.name} recorded a ${fmtN(pay)} payment against ${inv.no}`, String(inv.no), user);
         return json({ ok: true, receipt_no: recNo, status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial' });
+      }
+
+      case 'GET /api/payment-vouchers': {
+        requireRole(user, ['ceo', 'admin'], 'view payment vouchers');
+        return json({ rows: await (await coll.vouchers()).find({}).sort({ created_at: -1 }).limit(300).toArray() });
+      }
+      case 'POST /api/payment-vouchers': {
+        requireRole(user, ['ceo', 'admin'], 'prepare payment vouchers');
+        const b = await req.json();
+        const amount = Math.max(0, Math.trunc(Number(b.amount) || 0));
+        if (!String(b.payee ?? '').trim() || !String(b.particulars ?? '').trim() || !amount)
+          throw new HttpErr(400, 'Payee, particulars and amount are required');
+        const serial = await nextSerial('paymentvoucher');
+        const record = { serial, voucher_date: String(b.date ?? now()), payee: String(b.payee).slice(0, 120),
+          particulars: String(b.particulars).slice(0, 1000), amount,
+          method: ['cash','transfer','cheque','pos'].includes(String(b.method)) ? String(b.method) : 'cash',
+          cheque_no: String(b.cheque_no ?? ''), debit_account: String(b.debit_account ?? ''),
+          status: 'pending', prepared_by: user.uid, prepared_name: user.name,
+          checked_by: user.uid, checked_name: user.name, created_at: now() };
+        const out = await (await coll.vouchers()).insertOne(record);
+        await notify('voucherApproval', 'Payment Voucher awaiting approval',
+          `${user.name} submitted Payment Voucher ${pad9(serial)} for ${record.payee}.`, String(out.insertedId), user);
+        await audit('billing', 'voucher-create', `Payment Voucher ${pad9(serial)}`, user);
+        return json({ voucher: { _id: out.insertedId, ...record } }, 201);
+      }
+      case 'POST /api/payment-vouchers/approve': {
+        requireRole(user, ['ceo'], 'approve payment vouchers');
+        const b = await req.json();
+        let id: InstanceType<typeof ObjectId>; try { id = new ObjectId(String(b.id ?? '')); } catch { throw new HttpErr(400, 'Invalid voucher'); }
+        const vouchers = await coll.vouchers();
+        const voucher = await vouchers.findOneAndUpdate({ _id: id, status: 'pending' },
+          { $set: { status: 'processing' } }, { returnDocument: 'before' });
+        if (!voucher) { const old = await vouchers.findOne({ _id: id }); if (old?.status === 'paid' || old?.status === 'processing') return json({ ok: true }); throw new HttpErr(404, 'Pending voucher not found'); }
+        const t = now();
+        await (await coll.txns()).insertOne({ txn_type: 'expense', method: voucher.method,
+          amount: voucher.amount, reference: `PV-${pad9(Number(voucher.serial))}`, txn_date: t, created_by: user.uid });
+        await vouchers.updateOne({ _id: id }, { $set: { status: 'paid', approved_by: user.uid,
+          approved_name: user.name, paid_by: user.uid, paid_name: user.name, paid_at: t } });
+        await (await coll.notifications()).updateMany({ kind: 'voucherApproval', ref: String(id) },
+          { $set: { kind: 'transaction', title: 'Payment Voucher approved', message: `Payment Voucher ${pad9(Number(voucher.serial))} was paid.` } });
+        await audit('billing', 'voucher-pay', `Payment Voucher ${pad9(Number(voucher.serial))}`, user);
+        return json({ ok: true });
+      }
+
+      case 'GET /api/stock-receipts': {
+        requireRole(user, ['ceo', 'admin'], 'view stock receipts');
+        const rows = await (await coll.stockReceipts()).find({}).sort({ created_at: -1 }).limit(300).toArray();
+        return json({ rows });
+      }
+
+      case 'POST /api/stock-receipts': {
+        requireRole(user, ['ceo', 'admin'], 'prepare stock receipts');
+        const b = await req.json();
+        const input = Array.isArray(b.rows) ? b.rows : [];
+        const rows = input.map((r: Record<string, unknown>, i: number) => ({
+          sno: i + 1, product_id: String(r.product_id ?? ''),
+          particulars: String(r.particulars ?? '').slice(0, 160),
+          quantity: Math.max(0, Math.trunc(Number(r.quantity) || 0)),
+          damaged: Math.max(0, Math.trunc(Number(r.damaged) || 0)),
+          missing: Math.max(0, Math.trunc(Number(r.missing) || 0)),
+        })).filter((r: Record<string, unknown>) => r.product_id && Number(r.quantity) > 0);
+        if (!rows.length) throw new HttpErr(400, 'Add at least one stock item');
+        for (const r of rows) {
+          if (Number(r.damaged) + Number(r.missing) > Number(r.quantity))
+            throw new HttpErr(400, `Deficits exceed quantity on row ${r.sno}`);
+          if (!await (await coll.products()).findOne({ _id: r.product_id }))
+            throw new HttpErr(400, `Unknown stock item on row ${r.sno}`);
+        }
+        const serial = await nextSerial('stockreceipt');
+        const record = { serial, receipt_date: String(b.date ?? now()), rows,
+          status: 'pending', receiver_id: user.uid, receiver_name: user.name,
+          receiver_signature: String(b.receiver_signature ?? ''), created_at: now() };
+        const out = await (await coll.stockReceipts()).insertOne(record);
+        await audit('inventory', 'stock-receipt-create', `Stock Receipt ${pad9(serial)}`, user);
+        await notify('stockApproval', 'Stock Receipt awaiting approval',
+          `${user.name} submitted Stock Receipt ${pad9(serial)} for your approval.`,
+          String(out.insertedId), user);
+        return json({ receipt: { _id: out.insertedId, ...record } }, 201);
+      }
+
+      case 'POST /api/stock-receipts/approve': {
+        requireRole(user, ['ceo'], 'approve stock receipts');
+        const b = await req.json();
+        // general document signature prompt is disabled in Settings.
+        let id: InstanceType<typeof ObjectId>;
+        try { id = new ObjectId(String(b.id ?? '')); } catch { throw new HttpErr(400, 'Invalid stock receipt'); }
+        const c = await coll.stockReceipts();
+        // Atomically claim approval: repeated/double taps cannot add stock twice.
+        const receipt = await c.findOneAndUpdate(
+          { _id: id, status: 'pending' }, { $set: { status: 'processing' } },
+          { returnDocument: 'before' });
+        if (!receipt) {
+          const existing = await c.findOne({ _id: id });
+          if (!existing) throw new HttpErr(404, 'Stock receipt not found');
+          if (existing.status === 'approved' || existing.status === 'processing') return json({ ok: true, receipt: existing });
+          throw new HttpErr(409, 'Stock receipt cannot be approved');
+        }
+        for (const r of receipt.rows ?? []) {
+          const net = Math.max(0, Number(r.quantity) - Number(r.damaged) - Number(r.missing));
+          if (net) await (await coll.products()).updateOne({ _id: String(r.product_id) }, { $inc: { qty_on_hand: net }, $set: { updated_at: now() } });
+          await (await coll.adjustments()).insertOne({ product_id: String(r.product_id), delta: net,
+            reason: 'restock', note: `Stock Receipt ${pad9(Number(receipt.serial))}; damaged ${r.damaged}; missing ${r.missing}`,
+            by: user.uid, by_name: user.name, created_at: now() });
+        }
+        await c.updateOne({ _id: id, status: 'pending' }, { $set: { status: 'approved', approved_at: now(),
+          approver_id: user.uid, approver_name: user.name, approval_signature: String(b.approval_signature ?? '') } });
+        await (await coll.notifications()).updateMany(
+          { kind: 'stockApproval', ref: String(id) },
+          { $set: { kind: 'stock', title: 'Stock Receipt approved',
+            message: `Stock Receipt ${pad9(Number(receipt.serial))} was approved by ${user.name}.` } });
+        await audit('inventory', 'stock-receipt-approve', `Stock Receipt ${pad9(Number(receipt.serial))}`, user);
+        await notify('stock', 'Stock quantities updated',
+          `Stock Receipt ${pad9(Number(receipt.serial))} was approved and net quantities were added.`,
+          String(id), user);
+        return json({ ok: true });
       }
 
       case 'POST /api/settings': {
@@ -838,22 +1107,233 @@ Deno.serve(async (req: Request) => {
         return json({ ok: true, settings: await st.findOne({ _id: 'settings' }), serials: await peekSerials() });
       }
 
+      case 'GET /api/office-files': {
+        const kind = String(url.searchParams.get('kind') ?? '');
+        if (!['sheet', 'slide'].includes(kind)) throw new HttpErr(400, 'Invalid office file type');
+        const rows = await (await coll.officeFiles()).find({ kind, deleted_at: { $exists: false } })
+          .sort({ updated_at: -1 }).limit(200).toArray();
+        return json({ files: rows.map((r: Record<string, unknown>) => ({
+          id: String(r._id), kind: r.kind, title: r.title, content: r.content,
+          owner: r.owner, owner_name: r.owner_name, revision: r.revision ?? 1,
+          created_at: r.created_at, updated_at: r.updated_at,
+        })) });
+      }
+      case 'POST /api/office-files/save': {
+        const b = await req.json();
+        const kind = String(b.kind ?? '');
+        if (!['sheet', 'slide'].includes(kind)) throw new HttpErr(400, 'Invalid office file type');
+        const id = String(b.id ?? crypto.randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+        const title = String(b.title ?? '').trim().slice(0, 180);
+        if (!title) throw new HttpErr(400, 'A title is required');
+        const content = b.content;
+        const encoded = new TextEncoder().encode(JSON.stringify(content));
+        if (encoded.length > 2_000_000) throw new HttpErr(413, 'Office file is too large');
+        const collection = await coll.officeFiles();
+        const existing = await collection.findOne({ _id: id }) as Record<string, unknown> | null;
+        if (existing && existing.owner !== user.uid && !['ceo', 'admin'].includes(user.role))
+          throw new HttpErr(403, 'Only the owner or management can edit this file');
+        const baseRevision = Number(b.base_revision ?? 0);
+        const currentRevision = Number(existing?.revision ?? 0);
+        if (existing && baseRevision !== currentRevision)
+          throw new HttpErr(409, 'This file changed on another device. Reload it before saving.');
+        const timestamp = now();
+        const unchanged = existing && existing.title === title && JSON.stringify(existing.content) === JSON.stringify(content);
+        if (unchanged) return json({ ok: true, id, revision: currentRevision, unchanged: true });
+        await collection.updateOne({ _id: id }, { $set: {
+          kind, title, content, owner: existing?.owner ?? user.uid,
+          owner_name: existing?.owner_name ?? user.name, updated_by: user.uid,
+          updated_by_name: user.name, updated_at: timestamp,
+          created_at: existing?.created_at ?? timestamp, revision: currentRevision + 1,
+        } }, { upsert: true });
+        await audit('documents', `save-office-${kind}`, title, user);
+        return json({ ok: true, id, revision: currentRevision + 1 });
+      }
+      case 'POST /api/office-files/delete': {
+        const b = await req.json();
+        const id = String(b.id ?? '');
+        const collection = await coll.officeFiles();
+        const existing = await collection.findOne({ _id: id }) as Record<string, unknown> | null;
+        if (!existing) throw new HttpErr(404, 'Office file not found');
+        if (existing.owner !== user.uid && !['ceo', 'admin'].includes(user.role))
+          throw new HttpErr(403, 'Only the owner or management can delete this file');
+        await collection.updateOne({ _id: id }, { $set: { deleted_at: now(), deleted_by: user.uid } });
+        await audit('documents', 'delete-office-file', String(existing.title ?? id), user);
+        return json({ ok: true });
+      }
+      case 'GET /api/office-documents': {
+        const rows = await (await coll.officeDocs()).find({ deleted_at: { $exists: false } })
+          .sort({ updated_at: -1 }).limit(500).toArray();
+        return json({ documents: rows.map((r: Record<string, unknown>) => ({
+          id: String(r._id), title: r.title, blocks: r.blocks, owner: r.owner,
+          owner_name: r.owner_name, created_at: r.created_at, updated_at: r.updated_at,
+          revision: r.revision ?? 1,
+          versions: Array.isArray(r.versions) ? (r.versions as Array<Record<string, unknown>>).map(v => ({
+            revision: v.revision, saved_at: v.saved_at, saved_by_name: v.saved_by_name ?? '',
+          })) : [],
+        })) });
+      }
+      case 'POST /api/office-documents/save': {
+        const b = await req.json();
+        const id = String(b.id ?? crypto.randomUUID()).replace(/[^A-Za-z0-9_-]/g, '').slice(0, 80);
+        const title = String(b.title ?? '').trim().slice(0, 160);
+        const blocks = Array.isArray(b.blocks) ? b.blocks.slice(0, 300) : [];
+        if (!id || !title) throw new HttpErr(400, 'Document title is required');
+        const encodedSize = new TextEncoder().encode(JSON.stringify(blocks)).length;
+        if (encodedSize > 2_000_000) throw new HttpErr(400, 'Editable document exceeds the 2 MB limit');
+        const collection = await coll.officeDocs();
+        const existing = await collection.findOne({ _id: id }) as Record<string, unknown> | null;
+        if (existing && existing.owner !== user.uid && !['ceo', 'admin'].includes(user.role)) {
+          throw new HttpErr(403, 'Only the owner or management can edit this document');
+        }
+        const currentRevision = Number(existing?.revision ?? 0);
+        const baseRevision = Number(b.base_revision ?? currentRevision);
+        if (existing && baseRevision !== currentRevision) {
+          throw new HttpErr(409, 'This document changed on another device. Reopen it before editing further.');
+        }
+        if (existing && existing.title === title && JSON.stringify(existing.blocks ?? []) === JSON.stringify(blocks)) {
+          return json({ ok: true, unchanged: true, id, revision: currentRevision, updated_at: existing.updated_at });
+        }
+        const timestamp = now();
+        const revision = currentRevision + 1;
+        if (existing) {
+          const snapshot = { revision: existing.revision ?? 1, title: existing.title,
+            blocks: existing.blocks, saved_at: existing.updated_at,
+            saved_by: existing.updated_by ?? existing.owner,
+            saved_by_name: existing.updated_by_name ?? existing.owner_name };
+          await collection.updateOne({ _id: id }, {
+            $set: { title, blocks, updated_at: timestamp, updated_by: user.uid,
+              updated_by_name: user.name, revision },
+            $push: { versions: { $each: [snapshot], $slice: -20 } },
+          });
+        } else {
+          await collection.insertOne({ _id: id, title, blocks, owner: user.uid,
+            owner_name: user.name, created_at: timestamp, updated_at: timestamp,
+            updated_by: user.uid, updated_by_name: user.name, revision: 1, versions: [] });
+        }
+        await audit('documents', existing ? 'edit-office-document' : 'create-office-document', title, user);
+        return json({ ok: true, id, revision, updated_at: timestamp }, existing ? 200 : 201);
+      }
+      case 'POST /api/office-documents/restore': {
+        const b = await req.json();
+        const id = String(b.id ?? '');
+        const wanted = Number(b.revision);
+        const collection = await coll.officeDocs();
+        const existing = await collection.findOne({ _id: id }) as Record<string, unknown> | null;
+        if (!existing) throw new HttpErr(404, 'Document not found');
+        if (existing.owner !== user.uid && !['ceo', 'admin'].includes(user.role)) {
+          throw new HttpErr(403, 'Only the owner or management can restore this document');
+        }
+        const versions = Array.isArray(existing.versions) ? existing.versions as Array<Record<string, unknown>> : [];
+        const version = versions.find(v => Number(v.revision) === wanted);
+        if (!version) throw new HttpErr(404, 'That document version is no longer available');
+        const timestamp = now();
+        const currentRevision = Number(existing.revision ?? 1);
+        const snapshot = { revision: currentRevision, title: existing.title, blocks: existing.blocks,
+          saved_at: existing.updated_at, saved_by: existing.updated_by ?? existing.owner,
+          saved_by_name: existing.updated_by_name ?? existing.owner_name };
+        await collection.updateOne({ _id: id }, {
+          $set: { title: version.title, blocks: version.blocks, updated_at: timestamp,
+            updated_by: user.uid, updated_by_name: user.name, revision: currentRevision + 1 },
+          $push: { versions: { $each: [snapshot], $slice: -20 } },
+        });
+        await audit('documents', 'restore-office-document', `${existing.title} revision ${wanted}`, user);
+        return json({ ok: true, revision: currentRevision + 1 });
+      }
+      case 'POST /api/office-documents/delete': {
+        const b = await req.json();
+        const id = String(b.id ?? '');
+        const collection = await coll.officeDocs();
+        const existing = await collection.findOne({ _id: id }) as Record<string, unknown> | null;
+        if (!existing) throw new HttpErr(404, 'Document not found');
+        if (existing.owner !== user.uid && !['ceo', 'admin'].includes(user.role)) {
+          throw new HttpErr(403, 'Only the owner or management can delete this document');
+        }
+        await collection.updateOne({ _id: id }, { $set: { deleted_at: now(), deleted_by: user.uid } });
+        await audit('documents', 'delete-office-document', String(existing.title ?? id), user);
+        return json({ ok: true });
+      }
+
+      case 'GET /api/cloud-documents': {
+        const rows = await (await coll.cloudDocs()).find({}).sort({ created_at: -1 }).limit(1000).toArray();
+        return json({ documents: rows.map((r: Record<string, unknown>) => ({
+          id: String(r._id), filename: r.filename, mime_type: r.mime_type,
+          size: r.size, created_at: r.created_at, created_by_name: r.created_by_name,
+          description: r.description ?? '',
+        })) });
+      }
+      case 'POST /api/cloud-documents/upload': {
+        if (!SERVICE_ROLE) throw new HttpErr(503, 'Cloud document storage is temporarily unavailable');
+        const b = await req.json();
+        const filename = String(b.filename ?? 'document.pdf').replace(/[^A-Za-z0-9._ -]/g, '_').slice(0, 160);
+        const mime = String(b.mime_type ?? 'application/pdf').slice(0, 80);
+        const encoded = String(b.base64 ?? '');
+        if (!encoded || encoded.length > 16_000_000) throw new HttpErr(400, 'Document is empty or exceeds the 12 MB cloud limit');
+        let bytes: Uint8Array;
+        try { bytes = Uint8Array.from(atob(encoded), c => c.charCodeAt(0)); }
+        catch { throw new HttpErr(400, 'Document data is invalid'); }
+        if (!bytes.length || bytes.length > 12 * 1024 * 1024) throw new HttpErr(400, 'Document is empty or exceeds the 12 MB cloud limit');
+        const digest = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))]
+          .map(x => x.toString(16).padStart(2, '0')).join('');
+        const existing = await (await coll.cloudDocs()).findOne({ content_hash: digest });
+        if (existing) return json({ ok: true, duplicate: true, document: existing });
+        await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
+          method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ id: 'office-documents', name: 'office-documents', public: false, file_size_limit: 12582912 }),
+        });
+        const path = `${user.uid}/${digest}-${filename}`;
+        const uploaded = await fetch(`${SUPABASE_URL}/storage/v1/object/office-documents/${encodeURIComponent(path).replaceAll('%2F', '/')}`, {
+          method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`,
+            'Content-Type': mime, 'x-upsert': 'false' }, body: bytes,
+        });
+        if (!uploaded.ok && uploaded.status !== 409) throw new HttpErr(502, 'Cloud document upload failed');
+        const record = { filename, mime_type: mime, size: bytes.length, storage_path: path,
+          content_hash: digest, description: String(b.description ?? '').slice(0, 500),
+          created_by: user.uid, created_by_name: user.name, created_at: now() };
+        const out = await ins(coll.cloudDocs(), record);
+        await audit('documents', 'cloud-upload', filename, user);
+        return json({ ok: true, document: { ...record, _id: out.insertedId } }, 201);
+      }
+      case 'POST /api/cloud-documents/download': {
+        const b = await req.json();
+        const id = String(b.id ?? '');
+        let doc = await (await coll.cloudDocs()).findOne({ _id: id }) as Record<string, unknown> | null;
+        if (!doc && /^[0-9a-f]{24}$/i.test(id)) doc = await (await coll.cloudDocs()).findOne({ _id: new ObjectId(id) }) as Record<string, unknown> | null;
+        if (!doc) throw new HttpErr(404, 'Cloud document not found');
+        const signed = await fetch(`${SUPABASE_URL}/storage/v1/object/sign/office-documents/${encodeURIComponent(String(doc.storage_path)).replaceAll('%2F', '/')}`, {
+          method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ expiresIn: 300 }),
+        });
+        const payload = await signed.json().catch(() => ({} as Record<string, unknown>)) as Record<string, unknown>;
+        if (!signed.ok) throw new HttpErr(502, 'Could not prepare the cloud download');
+        const signedPath = String(payload.signedURL ?? payload.signedUrl ?? '');
+        const downloadUrl = signedPath.startsWith('http') ? signedPath
+          : signedPath.startsWith('/storage/v1/') ? `${SUPABASE_URL}${signedPath}`
+          : `${SUPABASE_URL}/storage/v1${signedPath.startsWith('/object/') ? signedPath : `/object/sign/office-documents/${signedPath}`}`;
+        return json({ url: downloadUrl, filename: doc.filename, mime_type: doc.mime_type });
+      }
+
       case 'POST /api/docs/issue': {
         requireRole(user, ['ceo', 'admin'], 'issue freehand documents');
         const b = await req.json();
         const type = ['receipt', 'invoice', 'mils', 'waybill', 'deliverynote'].includes(b.type) ? b.type : null;
         if (!type) throw new HttpErr(400, 'Unknown document type');
-        await verifyPasscode(user, String(b.passcode ?? ''));
         const contact = String(b.contact ?? '');
         if (!contact && b.requireContact !== false) {
-          // owner rule: every issued document carries a customer phone or email
           throw new HttpErr(400, 'Customer phone or email is required on every document');
+        }
+        if (contact && !contact.includes('@') && !internationalPhone(contact)) {
+          throw new HttpErr(400, 'Phone number must include country code, e.g. +2348033498452');
+        }
+        const issueKey = String(b.issue_key ?? '').slice(0, 180);
+        if (issueKey) {
+          const existing = await (await coll.archive()).findOne({ issue_key: issueKey, signed_by: user.uid });
+          if (existing) return json({ serial: existing.serial, doc: existing, duplicate: true });
         }
         const serial = await nextSerial(type);
         const record = {
           doc_type: type, serial, customer: String(b.customer ?? '—').slice(0, 120) || '—',
           customer_contact: contact, total: Number(b.total) || 0,
-          signed_by: user.uid, signed_name: user.name,
+          signed_by: user.uid, signed_name: user.name, issue_key: issueKey || null,
           verify_hash: String(b.hash ?? '').slice(0, 64),
           filename: `mtek_${type}_${serial}_${Date.now()}.pdf`, issued_at: now(),
         };
@@ -861,6 +1341,140 @@ Deno.serve(async (req: Request) => {
         await audit('documents', 'issue', `${type} ${pad9(serial)}`, user);
         await notify('document', 'Document issued', `${user.name} issued ${type} No ${pad9(serial)} for ${record.customer}`, `${type} ${pad9(serial)}`, user);
         return json({ serial, doc: record, serials: await peekSerials() });
+      }
+      // ---- OFFLINE → SERVER replay -------------------------------------
+      // The apps ran in offline-first mode (Env.offlineDataMode) for a while;
+      // every record made on a device is replayed here IDEMPOTENTLY when the
+      // API is reconnected. Each row carries `offline_key`
+      // (<device>:<table>:<localId>); rows are inserted with $setOnInsert
+      // upserts so a second upload is a no-op. Device-issued numbers
+      // (receipt/invoice/MILS/document serials) are kept EXACTLY as printed,
+      // and the serial counters are raised ($max) past anything a device
+      // already used so future server-issued numbers never collide.
+      case 'POST /api/sync/import': {
+        const b = await req.json();
+        const device = String(b.device ?? '').replace(/[^A-Za-z0-9_-]/g, '').slice(0, 40);
+        if (!device) throw new HttpErr(400, 'device id required');
+        const canManage = user.role === 'ceo' || user.role === 'admin';
+        const accepted: string[] = [];
+        const skipped: string[] = [];
+        const rowsOf = (k: string): Record<string, unknown>[] =>
+          Array.isArray(b[k]) ? b[k].filter((r: unknown) => r && typeof r === 'object') : [];
+        // deno-lint-ignore no-explicit-any
+        const put = async (c: Promise<any>, key: string, doc: Record<string, unknown>, id?: string) => {
+          const filter = id ? { _id: id } : { offline_key: key };
+          await (await c).updateOne(filter as Record<string, unknown>,
+            { $setOnInsert: { ...doc, offline_key: key, offline_device: device, synced_by: user.uid, synced_at: now() } },
+            { upsert: true });
+          accepted.push(key);
+        };
+        // customers: _id = offline key so sales/invoices/MILS can reference
+        // them by the same string the device used.
+        const remapped: Record<string, string> = {}; // offline key → existing server _id
+        for (const r of rowsOf('customers')) {
+          const key = String(r.offline_key ?? '');
+          if (!key) continue;
+          const dup = await findDuplicateCustomer(String(r.name ?? ''), String(r.phone ?? ''));
+          if (dup && String(dup._id) !== key) { remapped[key] = String(dup._id); accepted.push(key); continue; }
+          await put(coll.customers(), key, {
+            name: String(r.name ?? '').slice(0, 120), kind: r.is_corporate ? 'corporate' : 'individual',
+            phone: String(r.phone ?? ''), email: String(r.email ?? ''), address: String(r.address ?? ''),
+            credit_balance: Number(r.credit_balance) || 0, created_by: user.uid, created_at: String(r.created_at ?? now()),
+          }, key);
+        }
+        for (const r of rowsOf('products')) {
+          const key = String(r.offline_key ?? '');
+          if (!key || !r.id || !r.name) continue;
+          if (!canManage) { skipped.push(key); continue; }
+          // device stock levels are authoritative for the offline period
+          await (await coll.products()).updateOne({ _id: String(r.id) }, { $set: {
+            name: String(r.name), brand: String(r.brand ?? '').trim().slice(0, 100), category: r.category ?? 'Fire',
+            cost_price: Number(r.cost_price) || 0, selling_price: Number(r.selling_price) || 0,
+            qty_on_hand: Math.max(0, Math.trunc(Number(r.qty_on_hand) || 0)),
+            reorder_level: Math.max(0, Math.trunc(Number(r.reorder_level) || 0)),
+            unit: r.unit ?? 'unit',
+            length: Number.isFinite(Number(r.length)) ? Number(r.length) : null,
+            length_unit: String(r.length_unit ?? ''),
+            width: Number.isFinite(Number(r.width)) ? Number(r.width) : null,
+            width_unit: String(r.width_unit ?? ''),
+            size: Number.isFinite(Number(r.size)) ? Number(r.size) : null,
+            size_unit: String(r.size_unit ?? ''),
+            weight: Number.isFinite(Number(r.weight)) ? Math.max(0, Number(r.weight)) : null,
+            weight_unit: ['mg', 'g', 'kg', 'tonne', 'oz', 'lb'].includes(String(r.weight_unit))
+              ? String(r.weight_unit) : '',
+            image_urls: Array.isArray(r.image_urls) ? r.image_urls.map(String).slice(0, 10) : [],
+            is_service: !!r.is_service, updated_at: now(),
+          } }, { upsert: true });
+          accepted.push(key);
+        }
+        const cref = (v: unknown) => { const k = v == null ? null : String(v); return k && remapped[k] ? remapped[k] : k; };
+        for (const r of rowsOf('sales')) {
+          const key = String(r.offline_key ?? ''); if (!key) continue;
+          await put(coll.sales(), key, {
+            customer_id: cref(r.customer_id), customer_name: String(r.customer_name ?? 'Walk-in customer'),
+            customer_contact: String(r.customer_contact ?? ''), method: String(r.method ?? 'cash'),
+            discount: Number(r.discount) || 0, total: Number(r.total) || 0,
+            items: Array.isArray(r.items) ? r.items : [], signed_by: user.uid, signed_name: String(r.signed_name ?? user.name),
+            customer_signature: String(r.customer_signature ?? ''), created_at: String(r.created_at ?? now()), offline_id: String(r.id ?? ''),
+          });
+        }
+        for (const r of rowsOf('transactions')) {
+          const key = String(r.offline_key ?? ''); if (!key) continue;
+          await put(coll.txns(), key, {
+            txn_type: String(r.txn_type ?? 'salePayment'), method: String(r.method ?? 'cash'), amount: Number(r.amount) || 0,
+            reference: String(r.reference ?? ''), txn_date: String(r.txn_date ?? now()), created_by: user.uid,
+          });
+        }
+        for (const r of rowsOf('receipts')) {
+          const key = String(r.offline_key ?? ''); if (!key || !r.no) continue;
+          await put(coll.receipts(), key, {
+            no: String(r.no), amount: Number(r.amount) || 0, method: String(r.method ?? 'cash'),
+            source: String(r.source ?? 'sale'), customer_id: r.customer_id ?? null, customer_name: String(r.customer_name ?? '—'),
+            customer_contact: String(r.customer_contact ?? ''), issued_by: user.uid, issued_name: String(r.issued_name ?? user.name),
+            customer_signature: String(r.customer_signature ?? ''), created_at: String(r.created_at ?? now()),
+          });
+        }
+        for (const r of rowsOf('invoices')) {
+          const key = String(r.offline_key ?? ''); if (!key || !r.no) continue;
+          const total = Number(r.total) || 0, paid = Number(r.amount_paid) || 0;
+          await put(coll.invoices(), key, {
+            no: String(r.no), customer_id: cref(r.customer_id), customer_name: String(r.customer_name ?? '—'),
+            status: paid >= total && total > 0 ? 'paid' : paid > 0 ? 'partial' : 'sent',
+            subtotal: total, vat: 0, total, amount_paid: paid, items: Array.isArray(r.items) ? r.items : [],
+            issued_by: user.uid, created_at: String(r.created_at ?? now()), updated_at: now(),
+          });
+        }
+        for (const r of rowsOf('mils')) {
+          const key = String(r.offline_key ?? ''); if (!key || !r.equipment) continue;
+          if (!canManage) { skipped.push(key); continue; }
+          const { offline_key: _k, ...rest } = r;
+          await put(coll.mils(), key, { ...rest, customer_id: cref(r.customer_id), recorded_by: user.uid, recorded_name: String(r.technician ?? user.name), created_at: String(r.created_at ?? r.service_date ?? now()) });
+        }
+        for (const r of rowsOf('adjustments')) {
+          const key = String(r.offline_key ?? ''); if (!key || !r.product_id) continue;
+          if (!canManage) { skipped.push(key); continue; }
+          await put(coll.adjustments(), key, {
+            product_id: String(r.product_id), delta: Math.trunc(Number(r.delta) || 0), reason: String(r.reason ?? 'correction'),
+            note: String(r.note ?? ''), by: user.uid, by_name: user.name, created_at: String(r.created_at ?? now()),
+          });
+        }
+        for (const r of rowsOf('documents')) {
+          const key = String(r.offline_key ?? ''); if (!key || !r.doc_type) continue;
+          await put(coll.archive(), key, {
+            doc_type: String(r.doc_type), serial: Number(r.serial) || 0, customer: String(r.customer ?? '—').slice(0, 120),
+            customer_contact: String(r.customer_contact ?? ''), total: Number(r.total) || 0,
+            signed_by: user.uid, signed_name: String(r.signed_name ?? user.name), verify_hash: String(r.verify_hash ?? '').slice(0, 64),
+            filename: `mtek_${r.doc_type}_${r.serial}_offline.pdf`, issued_at: String(r.issued_at ?? now()),
+          });
+        }
+        // raise serial counters past anything the device already issued
+        const serials = (b.serials && typeof b.serials === 'object') ? b.serials as Record<string, unknown> : {};
+        for (const t of BOOK_TYPES) {
+          const v = Math.trunc(Number(serials[t]) || 0);
+          if (v > 0) await (await coll.serials()).updateOne({ _id: t } as Record<string, unknown>, { $max: { last_used: v } }, { upsert: true });
+        }
+        if (accepted.length) await audit('core', 'offline-sync', `${device}: ${accepted.length} records`, user);
+        return json({ ok: true, accepted, skipped, remapped, serials: await peekSerials() });
       }
       case 'GET /api/docs/history': {
         const docs = await (await coll.archive()).find({}).sort({ issued_at: -1 }).limit(500).toArray();
@@ -879,7 +1493,7 @@ Deno.serve(async (req: Request) => {
         requireRole(user, ['ceo', 'admin'], 'record MILS jobs');
         const b = await req.json();
         const doc = { ...b, mils_no: b.mils_no || 'MILS-' + pad9(await nextSerial('mils')), recorded_by: user.uid, recorded_name: user.name, created_at: now() };
-        const out = await (await coll.mils()).insertOne(doc);
+        const out = await ins(coll.mils(), doc);
         await audit('mils', 'create', String(out.insertedId), user);
         await notify('mils', 'MILS job recorded', `${user.name} recorded MILS job ${doc.mils_no}`, doc.mils_no, user);
         return json({ ok: true, id: String(out.insertedId), mils_no: doc.mils_no, mils: doc }, 201);
@@ -937,7 +1551,7 @@ Deno.serve(async (req: Request) => {
           created_by: user.uid, created_by_name: user.name, created_at: now(),
           read_by: [] as Array<{ uid: string; name: string; at: string }>,
         };
-        const out = await (await coll.notifications()).insertOne(doc);
+        const out = await ins(coll.notifications(), doc);
         await audit('core', 'announcement', title, user);
         return json({ ok: true, id: String(out.insertedId) }, 201);
       }
@@ -949,12 +1563,57 @@ Deno.serve(async (req: Request) => {
       case 'GET /api/staff': {
         requireRole(user, ['ceo', 'admin'], 'view the staff directory');
         const rows = await (await coll.profiles()).find({}).sort({ full_name: 1 }).toArray();
+        const unique = new Map<string, Record<string, unknown>>();
+        for (const row of rows as Array<Record<string, unknown>>) {
+          const email = String(row.email ?? '').trim().toLowerCase();
+          const key = email || `uid:${String(row._id)}`;
+          const previous = unique.get(key);
+          const previousAt = String(previous?.updated_at ?? previous?.created_at ?? '');
+          const rowAt = String(row.updated_at ?? row.created_at ?? '');
+          if (!previous || rowAt >= previousAt) unique.set(key, row);
+        }
         return json({
-          staff: rows.map((r: Record<string, unknown>) => ({
-            uid: String(r._id), name: String(r.full_name ?? ''), email: String(r.email ?? ''),
-            phone: String(r.phone ?? ''), role: String(r.role ?? 'sales'), created_at: r.created_at ?? null,
-          })),
+          staff: Array.from(unique.values()).map((r: Record<string, unknown>) => {
+            const email = String(r.email ?? '').trim().toLowerCase();
+            return {
+              uid: String(r._id), name: String(r.full_name ?? ''), email,
+              phone: email === CEO_EMAIL ? CEO_PHONE : String(r.phone ?? ''),
+              role: email === CEO_EMAIL ? 'ceo' : String(r.role ?? 'sales'),
+              staff_id: String(r.staff_id ?? `MFSL-${String(r._id).replaceAll('-', '').slice(0, 8).toUpperCase()}`),
+              passport_photo: String(r.passport_photo ?? ''),
+              created_at: r.created_at ?? null,
+            };
+          }),
         });
+      }
+      case 'POST /api/staff/delete': {
+        requireRole(user, ['ceo'], 'delete staff accounts');
+        if (!SERVICE_ROLE) throw new HttpErr(503, 'Staff deletion is temporarily unavailable');
+        const b = await req.json();
+        const targetUid = String(b.uid ?? '').trim();
+        if (!targetUid) throw new HttpErr(400, 'Staff member id required');
+        if (targetUid === user.uid) throw new HttpErr(400, 'The signed-in CEO account cannot delete itself');
+        const profiles = await coll.profiles();
+        const target = await profiles.findOne({ _id: targetUid }) as Record<string, unknown> | null;
+        if (!target) throw new HttpErr(404, 'Staff member not found');
+        if (String(target.email ?? '').toLowerCase() === CEO_EMAIL || target.role === 'ceo') {
+          throw new HttpErr(400, 'The CEO account cannot be deleted');
+        }
+        // Delete the real Supabase Auth identity first. A 404 is acceptable on
+        // retry, allowing a previous partial attempt to finish profile cleanup.
+        const authDelete = await fetch(`${SUPABASE_URL}/auth/v1/admin/users/${targetUid}`, {
+          method: 'DELETE',
+          headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}` },
+        });
+        if (!authDelete.ok && authDelete.status !== 404) {
+          throw new HttpErr(502, 'Supabase rejected the staff deletion; no local success was recorded');
+        }
+        await profiles.deleteOne({ _id: targetUid });
+        profileCache.delete(targetUid);
+        await audit('people', 'delete-staff', String(target.email ?? targetUid), user);
+        await notify('staff', 'Staff account deleted',
+          `${user.name} permanently removed ${target.full_name ?? target.email} from MFSL Office`, targetUid, user);
+        return json({ ok: true, auth_deleted: true, profile_deleted: true });
       }
       case 'POST /api/staff/role': {
         requireRole(user, ['ceo'], 'promote or demote staff');
@@ -985,6 +1644,10 @@ Deno.serve(async (req: Request) => {
     // never to the app) and return one plain, user-safe message. Raw driver
     // errors / stack text must never reach a production screen.
     console.error('data-api unhandled error:', e);
-    return err(500, 'Something went wrong on the server — please try again');
+    // TEMPORARY diagnostics (2026-09-03): the Supabase log viewer is not
+    // reachable from the owner's tooling, so surface a short, sanitised
+    // error detail to the app until the issue path is proven stable.
+    const detail = String((e as Error)?.message ?? e).replace(/mongodb(\+srv)?:\/\/\S+/gi, '[uri]').slice(0, 160);
+    return err(500, `Something went wrong on the server — ${detail}`);
   }
 });

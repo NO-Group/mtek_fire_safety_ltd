@@ -10,6 +10,40 @@ import '../data/store.dart';
 import '../core/format.dart' as fmt;
 import '../core/theme.dart';
 
+/// Password input with an explicit reveal/hide control. Keeping this shared
+/// ensures sign-in, registration and account-management passwords all behave
+/// consistently.
+class RevealPasswordField extends StatefulWidget {
+  const RevealPasswordField({super.key, required this.controller, required this.label, this.prefixIcon});
+  final TextEditingController controller;
+  final String label;
+  final IconData? prefixIcon;
+
+  @override
+  State<RevealPasswordField> createState() => _RevealPasswordFieldState();
+}
+
+class _RevealPasswordFieldState extends State<RevealPasswordField> {
+  bool _hidden = true;
+
+  @override
+  Widget build(BuildContext context) => TextField(
+    controller: widget.controller,
+    obscureText: _hidden,
+    enableSuggestions: false,
+    autocorrect: false,
+    decoration: InputDecoration(
+      labelText: widget.label,
+      prefixIcon: widget.prefixIcon == null ? null : Icon(widget.prefixIcon),
+      suffixIcon: IconButton(
+        tooltip: _hidden ? 'Show password' : 'Hide password',
+        icon: Icon(_hidden ? Icons.visibility_outlined : Icons.visibility_off_outlined),
+        onPressed: () => setState(() => _hidden = !_hidden),
+      ),
+    ),
+  );
+}
+
 /// Small reusable building blocks shared by all screens — the single source
 /// of the app's visual language (hero headers, gradient stat cards, status
 /// chips, empty states, section titles).
@@ -30,7 +64,8 @@ class PageHeader extends StatelessWidget {
 
   @override
   Widget build(BuildContext context) {
-    return Row(
+    final colors = Theme.of(context).colorScheme;
+    final identity = Row(
       crossAxisAlignment: CrossAxisAlignment.center,
       children: [
         Container(
@@ -50,29 +85,52 @@ class PageHeader extends StatelessWidget {
             children: [
               Text(
                 title,
+                maxLines: 2,
+                overflow: TextOverflow.ellipsis,
                 style: Theme.of(context).textTheme.headlineSmall?.copyWith(
                       fontWeight: FontWeight.w800,
-                      color: Mtek.ink,
+                      color: colors.onSurface,
                       letterSpacing: -0.4,
                     ),
               ),
               const SizedBox(height: 3),
-              Text(subtitle,
-                  style: const TextStyle(color: Mtek.gray500, fontSize: 13)),
+              Text(
+                subtitle,
+                maxLines: 3,
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(color: colors.onSurfaceVariant, fontSize: 13),
+              ),
             ],
           ),
         ),
-        if (actions.isNotEmpty) ...[
-          const SizedBox(width: 12),
-          Wrap(
-            spacing: 8,
-            runSpacing: 8,
-            alignment: WrapAlignment.end,
-            children: actions,
-          ),
-        ],
       ],
     );
+    return LayoutBuilder(builder: (context, constraints) {
+      if (constraints.maxWidth < 640 && actions.isNotEmpty) {
+        return Column(
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            identity,
+            const SizedBox(height: 10),
+            Wrap(spacing: 8, runSpacing: 8, children: actions),
+          ],
+        );
+      }
+      return Row(children: [
+        Expanded(child: identity),
+        if (actions.isNotEmpty) ...[
+          const SizedBox(width: 12),
+          Flexible(
+            child: Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              alignment: WrapAlignment.end,
+              children: actions,
+            ),
+          ),
+        ],
+      ]);
+    });
   }
 }
 
@@ -98,11 +156,9 @@ class SectionTitle extends StatelessWidget {
         const SizedBox(width: 8),
         Text(
           label.toUpperCase(),
-          style: const TextStyle(
-            fontSize: 12,
-            letterSpacing: 1.2,
-            fontWeight: FontWeight.w800,
-            color: Mtek.gray600,
+          style: TextStyle(
+            fontSize: 12, letterSpacing: 1.2, fontWeight: FontWeight.w800,
+            color: Theme.of(context).colorScheme.onSurfaceVariant,
           ),
         ),
         const Spacer(),
@@ -151,15 +207,15 @@ class StatCard extends StatelessWidget {
                 const SizedBox(width: 10),
                 Expanded(
                   child: Text(label,
-                      style: const TextStyle(
-                          color: Mtek.gray500, fontSize: 12.5, fontWeight: FontWeight.w600)),
+                      style: TextStyle(
+                          color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 12.5, fontWeight: FontWeight.w600)),
                 ),
               ],
             ),
             const SizedBox(height: 14),
             Text(value,
-                style: const TextStyle(
-                    fontSize: 26, fontWeight: FontWeight.w800, color: Mtek.ink)),
+                style: TextStyle(
+                    fontSize: 26, fontWeight: FontWeight.w800, color: Theme.of(context).colorScheme.onSurface)),
             if (hint != null) ...[
               const SizedBox(height: 5),
               Row(
@@ -172,7 +228,7 @@ class StatCard extends StatelessWidget {
                   const SizedBox(width: 7),
                   Expanded(
                     child: Text(hint!,
-                        style: const TextStyle(color: Mtek.gray500, fontSize: 11.5)),
+                        style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 11.5)),
                   ),
                 ],
               ),
@@ -204,9 +260,9 @@ class MetricPill extends StatelessWidget {
     return Container(
       padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.white,
+        color: Theme.of(context).colorScheme.surfaceContainer,
         borderRadius: BorderRadius.circular(12),
-        border: Border.all(color: Mtek.gray200),
+        border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
       ),
       child: Row(
         mainAxisSize: MainAxisSize.min,
@@ -217,10 +273,10 @@ class MetricPill extends StatelessWidget {
             crossAxisAlignment: CrossAxisAlignment.start,
             children: [
               Text(label,
-                  style: const TextStyle(fontSize: 10.5, color: Mtek.gray500)),
+                  style: TextStyle(fontSize: 10.5, color: Theme.of(context).colorScheme.onSurfaceVariant)),
               Text(value,
-                  style: const TextStyle(
-                      fontSize: 13, fontWeight: FontWeight.w800, color: Mtek.ink)),
+                  style: TextStyle(
+                      fontSize: 13, fontWeight: FontWeight.w800, color: Theme.of(context).colorScheme.onSurface)),
             ],
           ),
         ],
@@ -306,7 +362,7 @@ class AmountText extends StatelessWidget {
       fmt.naira(amount),
       style: TextStyle(
         fontWeight: bold ? FontWeight.w700 : FontWeight.w500,
-        color: color ?? Mtek.ink,
+        color: color ?? Theme.of(context).colorScheme.onSurface,
         fontSize: size,
       ),
     );
@@ -331,16 +387,16 @@ class EmptyHint extends StatelessWidget {
               width: 64,
               height: 64,
               decoration: BoxDecoration(
-                color: Mtek.gray100,
+                color: Theme.of(context).colorScheme.surfaceContainerHighest,
                 shape: BoxShape.circle,
-                border: Border.all(color: Mtek.gray200),
+                border: Border.all(color: Theme.of(context).colorScheme.outlineVariant),
               ),
-              child: Icon(icon, size: 28, color: Mtek.gray400),
+              child: Icon(icon, size: 28, color: Theme.of(context).colorScheme.onSurfaceVariant),
             ),
             const SizedBox(height: 14),
             Text(message,
                 textAlign: TextAlign.center,
-                style: const TextStyle(color: Mtek.gray500, fontSize: 13.5)),
+                style: TextStyle(color: Theme.of(context).colorScheme.onSurfaceVariant, fontSize: 13.5)),
           ],
         ),
       ),
@@ -430,44 +486,94 @@ Future<List<String>?> pickMilsPhotos() async {
   return out.isEmpty ? null : out;
 }
 
-/// Picks the owner's updated products_seed.txt (stock import, CEO only).
-/// Returns the file content as text, or null when cancelled.
-Future<String?> pickProductsTxt() async {
-  final res = await FilePicker.platform.pickFiles(
-      type: FileType.custom, allowedExtensions: ['txt', 'tsv', 'csv'], withData: true);
-  final f = res?.files.single;
-  if (f == null) return null;
-  if (f.bytes != null && f.bytes!.isNotEmpty) return String.fromCharCodes(f.bytes!);
-  return null;
+Widget _storedImage(String source, {BoxFit fit = BoxFit.contain}) {
+  if (source.startsWith('data:image/')) {
+    try {
+      return Image.memory(base64Decode(source.split(',').last), fit: fit,
+        errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined));
+    } catch (_) {
+      return const Icon(Icons.broken_image_outlined);
+    }
+  }
+  return Image.network(source, fit: fit,
+    errorBuilder: (_, __, ___) => const Icon(Icons.broken_image_outlined));
+}
+
+/// A consistent, tappable business image. Full view supports pinch zoom and
+/// shows the description/details supplied by the owning record.
+class AppImage extends StatelessWidget {
+  final String source;
+  final String title;
+  final String details;
+  final double width;
+  final double height;
+  final BoxFit fit;
+  final BorderRadius borderRadius;
+
+  const AppImage({super.key, required this.source, required this.title,
+    this.details = '', required this.width, required this.height,
+    this.fit = BoxFit.cover, this.borderRadius = const BorderRadius.all(Radius.circular(10))});
+
+  @override
+  Widget build(BuildContext context) {
+    void open() {
+      Navigator.of(context).push(MaterialPageRoute(builder: (_) {
+        return Scaffold(
+          appBar: AppBar(title: Text(title)),
+          body: Column(children: [
+            Expanded(
+              child: Container(
+                color: Colors.black,
+                width: double.infinity,
+                child: InteractiveViewer(
+                  minScale: .5,
+                  maxScale: 5,
+                  child: Center(child: _storedImage(source)),
+                ),
+              ),
+            ),
+            if (details.isNotEmpty)
+              SafeArea(
+                top: false,
+                child: Padding(
+                  padding: const EdgeInsets.all(16),
+                  child: SizedBox(
+                    width: double.infinity,
+                    child: Text(details, style: const TextStyle(fontSize: 14, height: 1.4)),
+                  ),
+                ),
+              ),
+          ]),
+        );
+      }));
+    }
+
+    return Tooltip(
+      message: 'Open full view',
+      child: InkWell(
+        borderRadius: borderRadius,
+        onTap: open,
+        child: ClipRRect(
+          borderRadius: borderRadius,
+          child: SizedBox(width: width, height: height, child: _storedImage(source, fit: fit)),
+        ),
+      ),
+    );
+  }
 }
 
 /// Decoded preview of a stored data-URL photo.
 class MilsPhotoImage extends StatelessWidget {
   final String dataUrl;
   final double size;
-  const MilsPhotoImage({super.key, required this.dataUrl, this.size = 64});
+  final String title;
+  final String details;
+  const MilsPhotoImage({super.key, required this.dataUrl, this.size = 64,
+    this.title = 'Site photograph', this.details = 'MILS site photograph'});
 
   @override
-  Widget build(BuildContext context) {
-    Uint8List? bytes;
-    try {
-      bytes = base64Decode(dataUrl.split(',').last);
-    } catch (_) {
-      bytes = null;
-    }
-    return Container(
-      width: size,
-      height: size,
-      decoration: BoxDecoration(
-        color: Mtek.gray100,
-        borderRadius: BorderRadius.circular(10),
-      ),
-      clipBehavior: Clip.antiAlias,
-      child: bytes == null
-          ? const Icon(Icons.broken_image_outlined, size: 18, color: Mtek.gray400)
-          : Image.memory(bytes, width: size, height: size, fit: BoxFit.cover),
-    );
-  }
+  Widget build(BuildContext context) => AppImage(source: dataUrl, title: title,
+    details: details, width: size, height: size);
 }
 
 

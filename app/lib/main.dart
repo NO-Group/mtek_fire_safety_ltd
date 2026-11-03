@@ -3,7 +3,11 @@ import 'dart:async';
 import 'package:flutter/gestures.dart';
 import 'package:flutter/material.dart';
 
+import 'core/notification_service.dart';
+import 'core/permission_gate.dart';
+import 'core/preferences_controller.dart';
 import 'core/theme.dart';
+import 'core/theme_controller.dart';
 import 'core/widget_bridge.dart';
 import 'data/auth_store.dart';
 import 'data/store.dart';
@@ -19,6 +23,9 @@ Future<void> main() async {
     debugPrint('Flutter build error: ${details.exception}');
     return const _FriendlyError();
   };
+  await ThemeController.instance.load();
+  await PreferencesController.instance.load();
+  await NotificationService.instance.initialize();
   // Subscribe to home-widget / launcher-shortcut taps (Android only).
   unawaited(WidgetBridge.init());
   runApp(const MtekApp());
@@ -97,16 +104,54 @@ class MtekScrollBehavior extends MaterialScrollBehavior {
   }
 }
 
+class _NoTransitionsBuilder extends PageTransitionsBuilder {
+  const _NoTransitionsBuilder();
+
+  @override
+  Widget buildTransitions<T>(
+    PageRoute<T> route,
+    BuildContext context,
+    Animation<double> animation,
+    Animation<double> secondaryAnimation,
+    Widget child,
+  ) => child;
+}
+
 class MtekApp extends StatelessWidget {
   const MtekApp({super.key});
 
+  ThemeData _withPreferences(ThemeData theme) {
+    final preferences = PreferencesController.instance;
+    return theme.copyWith(
+      visualDensity: preferences.compactLists
+          ? const VisualDensity(horizontal: -2, vertical: -2)
+          : VisualDensity.standard,
+      pageTransitionsTheme: preferences.reduceMotion
+          ? const PageTransitionsTheme(builders: {
+              TargetPlatform.android: _NoTransitionsBuilder(),
+              TargetPlatform.windows: _NoTransitionsBuilder(),
+              TargetPlatform.linux: _NoTransitionsBuilder(),
+              TargetPlatform.macOS: _NoTransitionsBuilder(),
+              TargetPlatform.iOS: _NoTransitionsBuilder(),
+            })
+          : theme.pageTransitionsTheme,
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
-    return MaterialApp(
-      title: 'MFSL Inventory',
+    return AnimatedBuilder(
+      animation: Listenable.merge([
+        ThemeController.instance,
+        PreferencesController.instance,
+      ]),
+      builder: (context, _) => MaterialApp(
+      title: 'MFSL Office',
       debugShowCheckedModeBanner: false,
       scrollBehavior: MtekScrollBehavior(),
-      theme: MtekTheme.light(),
+      theme: _withPreferences(MtekTheme.light()),
+      darkTheme: _withPreferences(MtekTheme.dark()),
+      themeMode: ThemeController.instance.mode,
       // Clamp the device text-scale (owner's phone uses a very large system
       // font). At scale ≥1.5 every fixed-width row in the app overflowed,
       // painting the yellow/black "overflow" stripes over each screen and
@@ -130,6 +175,7 @@ class MtekApp extends StatelessWidget {
           return AuthStore.instance.isSignedIn ? const AppShell() : const LoginScreen();
         },
       ),
+    ),
     );
   }
 }
@@ -153,6 +199,7 @@ class _BootScreenState extends State<_BootScreen> {
     // 2026-09-01; previously every restart forced a fresh sign-in).
     AppStore.instance.init().then((_) async {
       await AuthStore.instance.restoreSession();
+      if (mounted) await PermissionGate.enforce(context);
       AuthStore.instance.ping();
     });
   }

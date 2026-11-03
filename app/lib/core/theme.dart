@@ -90,6 +90,139 @@ abstract final class Mtek {
 /// Convenience accessor used by main.dart.
 abstract final class MtekTheme {
   static ThemeData light() => mtekLightTheme();
+
+  static ThemeData dark() {
+    final scheme = ColorScheme.fromSeed(
+      seedColor: Mtek.brand400,
+      brightness: Brightness.dark,
+      primary: Mtek.brand300,
+      secondary: Mtek.gold400,
+      surface: Mtek.navy850,
+      error: const Color(0xFFFF6B6B),
+    );
+    return mtekLightTheme().copyWith(
+      brightness: Brightness.dark,
+      colorScheme: scheme,
+      scaffoldBackgroundColor: Mtek.navy950,
+      textTheme: mtekLightTheme().textTheme.apply(
+        bodyColor: const Color(0xFFF8FAFC),
+        displayColor: Colors.white,
+      ),
+      primaryTextTheme: mtekLightTheme().primaryTextTheme.apply(
+        bodyColor: Colors.white, displayColor: Colors.white),
+      iconTheme: const IconThemeData(color: Mtek.gray200),
+      listTileTheme: const ListTileThemeData(
+        textColor: Color(0xFFF8FAFC), iconColor: Mtek.gray200,
+        subtitleTextStyle: TextStyle(color: Mtek.gray300)),
+      cardTheme: CardThemeData(
+        elevation: 0,
+        color: Mtek.navy850,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.circular(Mtek.radius),
+          side: const BorderSide(color: Mtek.navy600),
+        ),
+      ),
+      dialogTheme: DialogThemeData(
+        backgroundColor: Mtek.navy850,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Mtek.radiusLg)),
+      ),
+      inputDecorationTheme: mtekLightTheme().inputDecorationTheme.copyWith(
+        fillColor: Mtek.navy800,
+        labelStyle: const TextStyle(color: Mtek.gray200),
+        hintStyle: const TextStyle(color: Mtek.gray400),
+        helperStyle: const TextStyle(color: Mtek.gray300),
+        prefixIconColor: Mtek.gray300,
+        suffixIconColor: Mtek.gray300,
+        enabledBorder: OutlineInputBorder(
+          borderRadius: BorderRadius.circular(Mtek.radiusSm),
+          borderSide: const BorderSide(color: Mtek.navy600),
+        ),
+      ),
+      chipTheme: mtekLightTheme().chipTheme.copyWith(
+        backgroundColor: Mtek.navy800,
+        selectedColor: Mtek.navy600,
+        side: const BorderSide(color: Mtek.navy600),
+        labelStyle: const TextStyle(color: Mtek.gray100),
+        secondaryLabelStyle: const TextStyle(color: Colors.white)),
+      outlinedButtonTheme: OutlinedButtonThemeData(style: OutlinedButton.styleFrom(
+        foregroundColor: Colors.white, side: const BorderSide(color: Mtek.gray400))),
+      textButtonTheme: TextButtonThemeData(style: TextButton.styleFrom(
+        foregroundColor: Mtek.brand300)),
+      dropdownMenuTheme: const DropdownMenuThemeData(
+        textStyle: TextStyle(color: Colors.white),
+        menuStyle: MenuStyle(backgroundColor: WidgetStatePropertyAll(Mtek.navy800))),
+      dividerTheme: const DividerThemeData(color: Mtek.navy600, thickness: 1, space: 1),
+      navigationBarTheme: mtekLightTheme().navigationBarTheme.copyWith(
+        backgroundColor: Mtek.navy900,
+        indicatorColor: Mtek.brand700,
+        labelTextStyle: WidgetStateProperty.resolveWith((states) => TextStyle(
+          color: states.contains(WidgetState.selected) ? Colors.white : Mtek.gray300,
+          fontSize: 11, fontWeight: states.contains(WidgetState.selected) ? FontWeight.w700 : FontWeight.w500)),
+        iconTheme: WidgetStateProperty.resolveWith((states) => IconThemeData(
+          color: states.contains(WidgetState.selected) ? Colors.white : Mtek.gray300)),
+      ),
+      popupMenuTheme: const PopupMenuThemeData(
+        color: Mtek.navy800,
+        surfaceTintColor: Colors.transparent,
+        textStyle: TextStyle(color: Colors.white),
+      ),
+      menuTheme: const MenuThemeData(style: MenuStyle(
+        backgroundColor: WidgetStatePropertyAll(Mtek.navy800),
+        surfaceTintColor: WidgetStatePropertyAll(Colors.transparent),
+      )),
+      snackBarTheme: SnackBarThemeData(
+        behavior: SnackBarBehavior.floating,
+        backgroundColor: Mtek.gray100,
+        contentTextStyle: const TextStyle(color: Mtek.gray900, fontSize: 13.5),
+        actionTextColor: Mtek.brand700,
+        shape: RoundedRectangleBorder(borderRadius: BorderRadius.circular(Mtek.radiusSm)),
+      ),
+      textSelectionTheme: const TextSelectionThemeData(
+        cursorColor: Mtek.brand300,
+        selectionColor: Mtek.navy600,
+        selectionHandleColor: Mtek.brand300,
+      ),
+      checkboxTheme: CheckboxThemeData(
+        fillColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Mtek.brand400 : Colors.transparent),
+        checkColor: const WidgetStatePropertyAll(Colors.white),
+        side: const BorderSide(color: Mtek.gray300),
+      ),
+      radioTheme: RadioThemeData(fillColor: WidgetStateProperty.resolveWith((states) =>
+        states.contains(WidgetState.selected) ? Mtek.brand300 : Mtek.gray300)),
+      switchTheme: SwitchThemeData(
+        thumbColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Colors.white : Mtek.gray300),
+        trackColor: WidgetStateProperty.resolveWith((states) =>
+          states.contains(WidgetState.selected) ? Mtek.brand600 : Mtek.navy600),
+      ),
+      progressIndicatorTheme: const ProgressIndicatorThemeData(
+        color: Mtek.brand300, linearTrackColor: Mtek.navy600),
+      tabBarTheme: const TabBarThemeData(
+        labelColor: Colors.white, unselectedLabelColor: Mtek.gray300,
+        indicatorColor: Mtek.brand300,
+      ),
+      dataTableTheme: const DataTableThemeData(
+        headingTextStyle: TextStyle(color: Colors.white, fontWeight: FontWeight.w700),
+        dataTextStyle: TextStyle(color: Mtek.gray100),
+        headingRowColor: WidgetStatePropertyAll(Mtek.navy800),
+        dividerThickness: 1,
+      ),
+      tooltipTheme: TooltipThemeData(
+        decoration: BoxDecoration(color: Mtek.gray100, borderRadius: BorderRadius.circular(8)),
+        textStyle: const TextStyle(color: Mtek.gray900, fontSize: 12),
+      ),
+      bottomSheetTheme: const BottomSheetThemeData(
+        backgroundColor: Mtek.navy850,
+        surfaceTintColor: Colors.transparent,
+        shape: RoundedRectangleBorder(
+          borderRadius: BorderRadius.vertical(top: Radius.circular(Mtek.radiusLg)),
+        ),
+      ),
+    );
+  }
 }
 
 /// Material 3 light theme branded for M-Tek.

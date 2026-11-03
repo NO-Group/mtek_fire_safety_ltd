@@ -3,6 +3,7 @@ import 'dart:convert';
 import 'package:flutter/material.dart';
 
 import '../../core/format.dart' as fmt;
+import '../../core/phone.dart';
 import '../../core/theme.dart';
 import '../../data/models.dart';
 import '../../data/auth_store.dart';
@@ -22,19 +23,32 @@ class SalesScreen extends StatefulWidget {
 
 class _SalesScreenState extends State<SalesScreen> {
   final Map<String, SaleItem> _cart = {};
+  final TextEditingController _search = TextEditingController();
   Customer? _customer;
   PaymentMethod _method = PaymentMethod.cash;
+  String _query = '';
+  bool _completing = false;
+  String? _pendingSaleKey;
+
+  @override
+  void dispose() {
+    _search.dispose();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
     final store = AppStore.instance;
-    final sellable = store.products.where((p) => !p.isOutOfStock || p.isService);
+    final sellable = store.products
+        .where((p) => !p.isOutOfStock || p.isService)
+        .where((p) => _fuzzyScore(p, _query) >= 0)
+        .toList()
+      ..sort((a, b) => _fuzzyScore(b, _query).compareTo(_fuzzyScore(a, _query)));
     final subtotal = _cart.values.fold(0, (s, i) => s + i.total);
 
     return LayoutBuilder(builder: (context, box) {
       final wide = box.maxWidth >= 900;
       final catalogue = _catalogueList(sellable);
-      final cartPanel = _cartPanel(store, subtotal);
 
       return Padding(
         padding: const EdgeInsets.all(20),
@@ -44,13 +58,27 @@ class _SalesScreenState extends State<SalesScreen> {
                 children: [
                   Expanded(flex: 5, child: catalogue),
                   const SizedBox(width: 16),
-                  SizedBox(width: 380, child: cartPanel),
+                  SizedBox(width: 380, child: _cartPanel(store, subtotal)),
                 ],
               )
             : Column(
                 children: [
                   Expanded(child: catalogue),
-                  cartPanel,
+                  const SizedBox(height: 10),
+                  SafeArea(
+                    top: false,
+                    child: SizedBox(
+                      width: double.infinity,
+                      child: FilledButton.icon(
+                        onPressed: () => _openCurrentSale(store),
+                        icon: const Icon(Icons.shopping_cart_checkout),
+                        label: Text(
+                          'Current Sale (${_cart.values.fold<int>(0, (sum, item) => sum + item.qty)})'
+                          '  ·  ${fmt.naira(subtotal)}',
+                        ),
+                      ),
+                    ),
+                  ),
                 ],
               ),
       );
@@ -66,12 +94,36 @@ class _SalesScreenState extends State<SalesScreen> {
             subtitle: 'Pick items — stock & receipts update automatically',
             icon: Icons.point_of_sale),
         const SizedBox(height: 14),
+        TextField(
+          controller: _search,
+          autofocus: false,
+          textInputAction: TextInputAction.search,
+          decoration: InputDecoration(
+            labelText: 'Search stock',
+            hintText: 'Product name, ID, category or unit',
+            prefixIcon: const Icon(Icons.search),
+            suffixIcon: _query.isEmpty
+                ? null
+                : IconButton(
+                    tooltip: 'Clear search',
+                    icon: const Icon(Icons.close),
+                    onPressed: () {
+                      _search.clear();
+                      setState(() => _query = '');
+                    },
+                  ),
+          ),
+          onChanged: (value) => setState(() => _query = value.trim().toLowerCase()),
+        ),
+        const SizedBox(height: 10),
         Expanded(
           child: Card(
             clipBehavior: Clip.antiAlias,
-            child: ListView.separated(
+            child: sellable.isEmpty
+                ? const EmptyHint('No in-stock products match this search')
+                : ListView.separated(
               itemCount: sellable.length,
-              separatorBuilder: (_, __) => const Divider(height: 1, color: Mtek.gray100),
+              separatorBuilder: (_, __) => const Divider(height: 1),
               itemBuilder: (context, i) {
                 final p = sellable.elementAt(i);
                 final inCart = _cart[p.id]?.qty ?? 0;
@@ -79,7 +131,8 @@ class _SalesScreenState extends State<SalesScreen> {
                   enabled: !p.isOutOfStock,
                   leading: CircleAvatar(
                     backgroundColor: Mtek.brandTint,
-                    child: Text(p.name.substring(0, 1), style: const TextStyle(color: Mtek.brand600, fontWeight: FontWeight.w700)),
+                    child: Text(p.name.trim().isEmpty ? '?' : p.name.trim()[0].toUpperCase(),
+                        style: const TextStyle(color: Mtek.brand600, fontWeight: FontWeight.w700)),
                   ),
                   title: Text(p.name, style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w600)),
                   subtitle: Text('${p.id} · ${p.isService ? "service" : "${p.qtyOnHand} ${p.unit} in stock"} · ${fmt.naira(p.sellingPrice)}'),
@@ -106,7 +159,62 @@ class _SalesScreenState extends State<SalesScreen> {
     );
   }
 
-  Widget _cartPanel(AppStore store, int subtotal) {
+  Future<void> _addCustomerAtSale(AppStore store, void Function(VoidCallback) update) async {
+    final name = TextEditingController(), phone = TextEditingController();
+    final ok = await showDialog<bool>(context: context, builder: (dialogContext) => AlertDialog(
+      title: const Text('Add new customer'),
+      content: Column(mainAxisSize: MainAxisSize.min, children: [
+        TextField(controller: name, autofocus: true, decoration: const InputDecoration(labelText: 'Name / company *')),
+        const SizedBox(height: 10),
+        CountryPhoneField(controller: phone, label: 'Phone number *'),
+      ]),
+      actions: [
+        TextButton(onPressed: () => Navigator.pop(dialogContext, false), child: const Text('Cancel')),
+        FilledButton(onPressed: () => Navigator.pop(dialogContext, true), child: const Text('Add customer')),
+      ],
+    ));
+    if (ok != true || !mounted) return;
+    final phoneError = internationalPhoneError(phone.text, required: true);
+    if (name.text.trim().length < 2 || phoneError != null) {
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(phoneError ?? 'Enter the customer name.')));
+      return;
+    }
+    final customer = Customer(
+      id: 'C${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
+      name: name.text.trim(), isCorporate: false,
+      phone: normalizeInternationalPhone(phone.text), email: '', address: '');
+    store.addCustomer(customer);
+    update(() => _customer = customer);
+  }
+
+  Widget _cartPanel(AppStore store, int subtotal, {StateSetter? routeSetState}) {
+    void update(VoidCallback change) {
+      setState(change);
+      routeSetState?.call(() {});
+    }
+    // Documents can be issued ad-hoc before a customer record exists. Make
+    // those session/backend-history identities immediately selectable at POS
+    // and avoid duplicate choices by normalised name + contact.
+    final customers = <Customer>[...store.customers];
+    final seen = <String>{
+      for (final c in customers) '${c.name.trim().toLowerCase()}|${c.phone.trim().toLowerCase()}',
+    };
+    for (final doc in store.docHistory) {
+      final key = '${doc.customer.trim().toLowerCase()}|${doc.customerContact.trim().toLowerCase()}';
+      if (doc.customer.trim().isEmpty || !seen.add(key)) continue;
+      customers.add(Customer(
+        id: 'doc-${doc.type}-${doc.serial}',
+        name: doc.customer.trim(),
+        isCorporate: false,
+        phone: doc.customerContact.contains('@') ? '' : doc.customerContact,
+        email: doc.customerContact.contains('@') ? doc.customerContact : '',
+        address: '',
+      ));
+    }
+    if (_customer != null && !customers.contains(_customer)) {
+      customers.removeWhere((c) => c.id == _customer!.id);
+      customers.insert(0, _customer!);
+    }
     return Card(
       child: Padding(
         padding: const EdgeInsets.all(18),
@@ -129,7 +237,7 @@ class _SalesScreenState extends State<SalesScreen> {
                     style: const TextStyle(fontWeight: FontWeight.w800, fontSize: 13)),
                 const Spacer(),
                 if (_cart.isNotEmpty)
-                  TextButton(onPressed: () => setState(() => _cart.clear()), child: const Text('Clear')),
+                  TextButton(onPressed: () => update(_cart.clear), child: const Text('Clear')),
               ],
             ),
             const SizedBox(height: 10),
@@ -138,11 +246,20 @@ class _SalesScreenState extends State<SalesScreen> {
               isExpanded: true,
               decoration: const InputDecoration(labelText: 'Customer'),
               items: [
-                for (final c in store.customers)
-                  DropdownMenuItem(value: c, child: Text(c.name, overflow: TextOverflow.ellipsis)),
+                for (final c in customers)
+                  DropdownMenuItem(
+                    value: c,
+                    child: Text(
+                      c.phone.isEmpty ? c.name : '${c.name} · ${c.phone}',
+                      overflow: TextOverflow.ellipsis,
+                    ),
+                  ),
               ],
-              onChanged: (c) => setState(() => _customer = c),
+              onChanged: (c) => update(() => _customer = c),
             ),
+            Align(alignment: Alignment.centerLeft, child: TextButton.icon(
+              onPressed: () => _addCustomerAtSale(store, update),
+              icon: const Icon(Icons.person_add_alt_1), label: const Text('Add new customer'))),
             const SizedBox(height: 12),
             ..._cart.values.map((i) => Padding(
                   padding: const EdgeInsets.only(bottom: 6),
@@ -191,8 +308,8 @@ class _SalesScreenState extends State<SalesScreen> {
                   ChoiceChip(
                     label: Text(MethodIcon.label(m)),
                     selected: _method == m,
-                    selectedColor: Mtek.brandTint,
-                    onSelected: (_) => setState(() => _method = m),
+                    selectedColor: Theme.of(context).brightness == Brightness.dark ? Mtek.navy600 : Mtek.brandTint,
+                    onSelected: (_) => update(() => _method = m),
                   ),
               ],
             ),
@@ -200,7 +317,12 @@ class _SalesScreenState extends State<SalesScreen> {
             SizedBox(
               width: double.infinity,
               child: FilledButton.icon(
-                onPressed: (_cart.isEmpty || _customer == null) ? null : _complete,
+                onPressed: (_cart.isEmpty || _customer == null || _completing)
+                    ? null
+                    : () async {
+                        await _complete();
+                        routeSetState?.call(() {});
+                      },
                 icon: const Icon(Icons.check_circle_outline),
                 label: Text(_method == PaymentMethod.credit
                     ? 'Complete — bill on invoice'
@@ -213,14 +335,68 @@ class _SalesScreenState extends State<SalesScreen> {
     );
   }
 
+  Future<void> _openCurrentSale(AppStore store) async {
+    await Navigator.of(context).push<void>(MaterialPageRoute(
+      fullscreenDialog: true,
+      builder: (routeContext) => StatefulBuilder(
+        builder: (context, routeSetState) {
+          final subtotal = _cart.values.fold<int>(0, (sum, item) => sum + item.total);
+          return Scaffold(
+            appBar: AppBar(
+              title: const Text('Current Sale'),
+              leading: IconButton(
+                tooltip: 'Back to products',
+                icon: const Icon(Icons.arrow_back),
+                onPressed: () => Navigator.of(routeContext).pop(),
+              ),
+            ),
+            body: SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(12),
+                child: _cartPanel(store, subtotal, routeSetState: routeSetState),
+              ),
+            ),
+          );
+        },
+      ),
+    ));
+    if (mounted) setState(() {});
+  }
+
+  /// Lightweight fuzzy ranking: exact/prefix/substring matches rank first;
+  /// otherwise all query characters must occur in order. This handles quick
+  /// counter searches such as "dcp6" → "DCP 6kg Fire Extinguisher" without
+  /// adding a heavyweight search dependency.
+  int _fuzzyScore(Product product, String query) {
+    if (query.isEmpty) return 0;
+    final haystack = '${product.name} ${product.id} ${product.category.name} ${product.unit}'
+        .toLowerCase();
+    if (haystack == query) return 1000;
+    if (haystack.startsWith(query)) return 800 - haystack.length;
+    final substring = haystack.indexOf(query);
+    if (substring >= 0) return 600 - substring;
+    var cursor = 0;
+    var gap = 0;
+    for (final code in query.codeUnits) {
+      final next = haystack.indexOf(String.fromCharCode(code), cursor);
+      if (next < 0) return -1;
+      gap += next - cursor;
+      cursor = next + 1;
+    }
+    return 300 - gap;
+  }
+
   void _add(Product p) {
     setState(() {
       final existing = _cart[p.id];
-      if (existing != null) {
-        _cart[p.id] = SaleItem(product: p, qty: existing.qty + 1);
-      } else {
-        _cart[p.id] = SaleItem(product: p, qty: 1);
+      final nextQuantity = (existing?.qty ?? 0) + 1;
+      if (!p.isService && nextQuantity > p.qtyOnHand) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text('Only ${p.qtyOnHand} ${p.unit} available.')),
+        );
+        return;
       }
+      _cart[p.id] = SaleItem(product: p, qty: nextQuantity);
     });
   }
 
@@ -237,9 +413,12 @@ class _SalesScreenState extends State<SalesScreen> {
   }
 
   Future<void> _complete() async {
+    if (_completing) return;
+    setState(() => _completing = true);
     final signer = await confirmSignature(context);
     if (signer == null) {
       if (mounted) {
+        setState(() => _completing = false);
         ScaffoldMessenger.of(context).showSnackBar(
             const SnackBar(content: Text('Not signed — sale not issued.')));
       }
@@ -249,15 +428,27 @@ class _SalesScreenState extends State<SalesScreen> {
     // stored with the sale + receipt — proof of purchase on the PDF.
     final customerSig = await _captureCustomerSignature();
     final store = AppStore.instance;
-    await store.completeSale(
-      customer: _customer!,
-      items: _cart.values.toList(),
-      method: _method,
-      signedBy: signer.name,
-      customerSignature: customerSig,
-      passcode: AuthStore.instance.lastVerifiedPasscode,
-    );
-    setState(() => _cart.clear());
+    _pendingSaleKey ??= 'sale-${AuthStore.instance.remoteSignInUid}-${DateTime.now().microsecondsSinceEpoch}';
+    try {
+      await store.completeSale(
+        customer: _customer!,
+        items: _cart.values.toList(),
+        method: _method,
+        signedBy: signer.name,
+        customerSignature: customerSig,
+        issueKey: _pendingSaleKey!,
+      );
+    } catch (error) {
+      if (mounted) {
+        setState(() => _completing = false);
+        ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+          backgroundColor: Mtek.danger,
+          content: Text(error.toString().replaceFirst('Exception: ', '')),
+        ));
+      }
+      return;
+    }
+    setState(() { _cart.clear(); _completing = false; _pendingSaleKey = null; });
     if (!mounted) return;
     ScaffoldMessenger.of(context).showSnackBar(SnackBar(
       backgroundColor: Mtek.success,
@@ -281,8 +472,8 @@ class _SalesScreenState extends State<SalesScreen> {
               const Text("Customer's signature",
                   style: TextStyle(fontWeight: FontWeight.w800)),
               const SizedBox(height: 4),
-              const Text('Proof of purchase — printed on the receipt. You may skip.',
-                  style: TextStyle(fontSize: 11.5, color: Mtek.gray500)),
+              Text('Proof of purchase — printed on the receipt. You may skip.',
+                  style: TextStyle(fontSize: 11.5, color: Theme.of(context).colorScheme.onSurfaceVariant)),
               const SizedBox(height: 12),
               SignaturePad(
                 onDone: (bytes) {

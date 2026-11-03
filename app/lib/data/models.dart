@@ -6,7 +6,7 @@ enum ProductCategory { fire, safety, security, solar, automation }
 
 enum PaymentMethod { cash, transfer, pos, credit }
 
-enum TxnType { salePayment, invoicePayment, refund }
+enum TxnType { salePayment, creditSale, invoicePayment, milsPayment, expense, refund }
 
 enum InvoiceStatus { unpaid, partial, paid, overdue }
 
@@ -17,23 +17,43 @@ enum AdjustmentReason { restock, damage, correction, returnToSupplier }
 class Product {
   final String id;
   final String name;
+  final String brand;
   final ProductCategory category;
   final int costPrice;
   final int sellingPrice;
   final int qtyOnHand;
   final int reorderLevel;
   final String unit;
+  final double? length;
+  final String lengthUnit;
+  final double? width;
+  final String widthUnit;
+  final double? size;
+  final String sizeUnit;
+  final double? weight;
+  final String weightUnit;
+  final List<String> imageUrls;
   final bool isService;
 
   const Product({
     required this.id,
     required this.name,
+    this.brand = '',
     required this.category,
     required this.costPrice,
     required this.sellingPrice,
     required this.qtyOnHand,
     required this.reorderLevel,
     this.unit = 'pcs',
+    this.length,
+    this.lengthUnit = '',
+    this.width,
+    this.widthUnit = '',
+    this.size,
+    this.sizeUnit = '',
+    this.weight,
+    this.weightUnit = '',
+    this.imageUrls = const [],
     this.isService = false,
   });
 
@@ -42,12 +62,18 @@ class Product {
   Product copyWith({int? qtyOnHand}) => Product(
         id: id,
         name: name,
+        brand: brand,
         category: category,
         costPrice: costPrice,
         sellingPrice: sellingPrice,
         qtyOnHand: qtyOnHand ?? this.qtyOnHand,
         reorderLevel: reorderLevel,
         unit: unit,
+        length: length, lengthUnit: lengthUnit,
+        width: width, widthUnit: widthUnit,
+        size: size, sizeUnit: sizeUnit,
+        weight: weight, weightUnit: weightUnit,
+        imageUrls: imageUrls,
         isService: isService,
       );
 }
@@ -119,6 +145,11 @@ class Transaction {
     required this.reference,
   });
   bool get isRefund => type == TxnType.refund;
+  bool get isReceivable => type == TxnType.creditSale;
+  bool get isPayment =>
+      type == TxnType.salePayment ||
+      type == TxnType.invoicePayment ||
+      type == TxnType.milsPayment;
 }
 
 class Receipt {
@@ -128,7 +159,7 @@ class Receipt {
   final int amount;
   final PaymentMethod method;
   final String forDoc; // sale id or invoice number
-  final String signedBy; // digitally signed via Signature Passcode
+  final String signedBy;
   final String issuedBy;
   final String customerSignature; // data: URL — customer signs on the device
 
@@ -290,6 +321,9 @@ class StaffMember {
   final String email;
   final String phone;
   final String role; // ceo | admin | sales
+  final String staffId;
+  final DateTime? createdAt;
+  final String passportPhoto;
 
   const StaffMember({
     required this.uid,
@@ -297,6 +331,9 @@ class StaffMember {
     required this.email,
     required this.phone,
     required this.role,
+    this.staffId = '',
+    this.createdAt,
+    this.passportPhoto = '',
   });
 
   factory StaffMember.fromJson(Map<String, dynamic> j) => StaffMember(
@@ -305,5 +342,8 @@ class StaffMember {
         email: '${j['email'] ?? ''}',
         phone: '${j['phone'] ?? ''}',
         role: '${j['role'] ?? 'sales'}',
+        staffId: '${j['staff_id'] ?? ''}',
+        createdAt: DateTime.tryParse('${j['created_at'] ?? ''}'),
+        passportPhoto: '${j['passport_photo'] ?? ''}',
       );
 }
