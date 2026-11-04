@@ -82,11 +82,14 @@ is no second table to drift.
 `git diff` comparison of route declarations:
 
 ```
-before=45 after=45      (HTTP ROUTE SET IDENTICAL)
+case  routes: before=45 after=45   IDENTICAL
+if(route ===) routes: before=5  after=5    IDENTICAL
+total HTTP /api routes: 50 before, 50 after
 ```
 
-All 45 `/api/...` routes and their JSON shapes are unchanged. The completed
-always-signed-in auth work is untouched; `static_checks.py` and
+The 45 `switch` routes plus the 5 public-auth `if (route === …)` routes —
+50 `/api/...` routes in total — and their JSON shapes are unchanged. The
+completed always-signed-in auth work is untouched; `static_checks.py` and
 `session_checks.py` still pass.
 
 ### CI / deploy
@@ -296,7 +299,7 @@ gates still pass.
 |---|---|
 | MongoDB / Atlas dependency anywhere in the repo | **removed** (CI asserts it stays gone) |
 | Supabase Postgres schema + atomic serial function | **provisioned and verified** |
-| All 45 `/api/...` routes + JSON shapes | **unchanged** |
+| All 50 `/api/...` routes + JSON shapes (45 switch + 5 public auth) | **unchanged** |
 | Real Postgres insert / read / update / filter / delete | **verified live** (`storage_roundtrip:"ok"`) |
 | Server-issued document serials (no offline serials) | **verified live** (`serial_rpc:"ok"`) |
 | Supabase Auth / JWT gate | **verified live** |
