@@ -108,6 +108,36 @@ revoke all on function public.mtek_cas_update(text, text, jsonb, jsonb)
 grant execute on function public.mtek_cas_update(text, text, jsonb, jsonb)
   to service_role;
 
+-- Point reads/deletes go through these two functions so no user-supplied id
+-- is ever interpolated into a PostgREST `eq.` URL filter. Quoted filter values
+-- were tried and failed against real PostgREST (the live health probe caught
+-- it); JSON bodies have no grammar to escape.
+create or replace function public.mtek_doc_get(p_collection text, p_id text)
+returns jsonb
+language sql
+security definer
+set search_path = public
+as $$
+  select doc from public.mtek_docs
+   where collection = p_collection and id = p_id;
+$$;
+revoke all on function public.mtek_doc_get(text, text)
+  from public, anon, authenticated;
+grant execute on function public.mtek_doc_get(text, text) to service_role;
+
+create or replace function public.mtek_doc_delete(p_collection text, p_id text)
+returns void
+language sql
+security definer
+set search_path = public
+as $$
+  delete from public.mtek_docs
+   where collection = p_collection and id = p_id;
+$$;
+revoke all on function public.mtek_doc_delete(text, text)
+  from public, anon, authenticated;
+grant execute on function public.mtek_doc_delete(text, text) to service_role;
+
 -- Exact row counts for every public table. pg_class.reltuples is -1 until a
 -- table has been ANALYZEd, so it cannot answer "does Supabase already hold
 -- business data?". This read-only helper gives the deploy log real numbers.
@@ -191,6 +221,11 @@ SELECT json_build_object(
     (select count(*) > 0 from pg_proc p
      join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and p.proname = 'mtek_cas_update'),
+  'mtek_rpc_ready',
+    (select count(*) = 4 from pg_proc p
+     join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and p.proname in
+       ('mtek_next_serial','mtek_cas_update','mtek_doc_get','mtek_doc_delete')),
   -- One-time inventory of this Supabase project. The deploy workflow writes
   -- the full SQL response into the rolling ci release log, so the team can
   -- see whether any business data already lives in Postgres (and in which

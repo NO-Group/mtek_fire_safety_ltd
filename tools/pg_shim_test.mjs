@@ -24,7 +24,7 @@ const end = src.indexOf(marker) + marker.length;
 if (start < 0 || end < marker.length) throw new Error('Could not find the Postgres shim in index.ts');
 const block = src.slice(start, end);
 const header = "const SUPABASE_URL = 'http://pg.mock';\nconst SERVICE_ROLE = 'test-service-key';\n";
-const exports = "\nexport { ObjectId, PgCollection, coll, collection, pgRequest, pgRows, pgCas, eqVal, matchDoc, applyUpdate };\n";
+const exports = "\nexport { ObjectId, PgCollection, coll, collection, pgRequest, pgRows, pgCas, matchDoc, applyUpdate };\n";
 const shimPath = path.join(os.tmpdir(), 'mtek_pg_shim.ts');
 fs.writeFileSync(shimPath, header + block + exports);
 
@@ -47,6 +47,8 @@ const canon = (v) => JSON.stringify(v);
 // When set, the next CAS call simulates a concurrent writer winning the
 // race before our UPDATE lands.
 let raceOnce = false;
+// Invariant: no user-supplied id may ever appear in a PostgREST URL filter.
+let unsafeFilterCount = 0;
 
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(url);
@@ -61,6 +63,16 @@ globalThis.fetch = async (url, opts = {}) => {
     store.set(k, { _id: p_type, last_used: n });
     serials.set(p_type, n);
     return new Response(JSON.stringify(n), { status: 200 });
+  }
+  if (u.pathname.endsWith('/rpc/mtek_doc_get')) {
+    const b = JSON.parse(opts.body);
+    const doc = store.get(key(b.p_collection, b.p_id));
+    return new Response(doc ? JSON.stringify(doc) : 'null', { status: 200 });
+  }
+  if (u.pathname.endsWith('/rpc/mtek_doc_delete')) {
+    const b = JSON.parse(opts.body);
+    store.delete(key(b.p_collection, b.p_id));
+    return new Response('', { status: 200 });
   }
   if (u.pathname.endsWith('/rpc/mtek_cas_update')) {
     const b = JSON.parse(opts.body);
@@ -82,6 +94,7 @@ globalThis.fetch = async (url, opts = {}) => {
   }
   if (!u.pathname.endsWith('/mtek_docs')) throw new Error('unexpected URL ' + url);
   const collection = eq(u.searchParams.get('collection'));
+  if (u.searchParams.has('id')) unsafeFilterCount++;
   const id = u.searchParams.has('id') ? eq(u.searchParams.get('id')) : null;
   if (opts.method === 'GET') {
     let rows = [...store.entries()]
@@ -110,7 +123,7 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 
 const {
-  ObjectId, coll, pgRequest, eqVal,
+  ObjectId, coll, pgRequest,
 } = await import(pathToFileURL(shimPath).href);
 
 let passed = 0;
@@ -128,8 +141,6 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   ok('ObjectId generates a 24-hex server id', /^[0-9a-f]{24}$/.test(oid.toString()));
   ok('ObjectId parses an existing hex', new ObjectId('A'.repeat(24)).toString() === 'a'.repeat(24));
   ok('ObjectId rejects junk', (() => { try { new ObjectId('nope'); return false; } catch { return true; } })());
-  ok('eqVal quotes and escapes the filter value',
-    eqVal('a,b."c"\\d') === 'eq.%22a%2Cb.%5C%22c%5C%22%5C%5Cd%22');
 
   // --- insert / findOne / find / sort / limit -----------------------------
   const products = await coll.products();
@@ -162,7 +173,7 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   const tricky = 'dev:c:F,001.a("q")\\z';
   const weird = await coll.customers();
   await weird.insertOne({ _id: tricky, name: 'Reserved chars' });
-  ok('id containing , . ( ) " : \\ survives a targeted lookup',
+  ok('hostile id survives a targeted lookup via JSON-body RPC',
     (await weird.findOne({ _id: tricky }))?.name === 'Reserved chars');
   ok('and survives updateOne + deleteOne',
     (await weird.updateOne({ _id: tricky }, { $set: { name: 'Renamed' } })).modifiedCount === 1
@@ -307,6 +318,9 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   const liveMap = Object.fromEntries(liveSerials.map(r => [String(r._id), Number(r.last_used ?? 0)]));
   ok('peekSerials / bootstrap sees the RPC-issued counter (single source of truth)',
     liveMap.invoice === 22 && liveMap.receiptIssue === 12);
+
+  ok('no user-supplied id ever entered a PostgREST URL filter',
+    unsafeFilterCount === 0);
 
   console.log(`\n${passed} checks passed, exitCode=${process.exitCode ?? 0}`);
 })().catch(e => { console.error(e); process.exitCode = 1; });

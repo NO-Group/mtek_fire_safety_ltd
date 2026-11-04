@@ -41,7 +41,7 @@ jobs:
       - name: Verify the Supabase-Postgres shim contract
         run: |
           set -euo pipefail
-          # 43 offline assertions cover every Mongo operator the route
+          # 51 offline assertions cover every Mongo operator the route
           # handlers use, plus the atomic serial allocator. No DB needed.
           node --experimental-strip-types tools/pg_shim_test.mjs
           if grep -q "npm:mongodb" supabase/functions/data-api/index.ts; then
@@ -73,7 +73,7 @@ jobs:
             echo "::error::Auth trigger repair HTTP $HTTP: $BODY"
             exit 1
           fi
-          if ! jq -e '.. | objects | select(has("verified")) | .verified == true and .auth_users_user_triggers == 0 and .mtek_docs_ready == true and .mtek_next_serial_ready == true and .mtek_cas_ready == true' /tmp/sql.json >/dev/null; then
+          if ! jq -e '.. | objects | select(has("verified")) | .verified == true and .auth_users_user_triggers == 0 and .mtek_docs_ready == true and .mtek_next_serial_ready == true and .mtek_cas_ready == true and .mtek_rpc_ready == true' /tmp/sql.json >/dev/null; then
             echo "::error::Postgres storage / trigger repair was not verified: $BODY"
             exit 1
           fi

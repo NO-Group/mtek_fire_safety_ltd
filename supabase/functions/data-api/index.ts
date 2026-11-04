@@ -114,16 +114,6 @@ const PG_URL = `${SUPABASE_URL}/rest/v1`;
 const newId = () => new ObjectId().toString();
 const enc = (v: string) => encodeURIComponent(v);
 
-/// PostgREST parses `eq.` filter values itself. A raw id containing a comma,
-/// dot, parenthesis or quote (offline keys contain ':'; product codes may
-/// contain '.') can be misparsed and match the wrong row — or none. Wrapping
-/// the value in double quotes keeps every character literal. %22 decodes to a
-/// literal quote in the query string before PostgREST sees it.
-function eqVal(v: string): string {
-  const escaped = v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
-  return `eq.%22${encodeURIComponent(escaped)}%22`;
-}
-
 function idOf(v: unknown): string | null {
   if (typeof v === 'string' && v) return v;
   if (v instanceof ObjectId) return v.toString();
@@ -175,10 +165,19 @@ const docsOf = (rows: unknown): AnyDoc[] => Array.isArray(rows)
 
 async function pgRows(collection: string, filter?: AnyDoc): Promise<AnyDoc[]> {
   const id = directId(filter);
-  const base = id == null
-    ? `${PG_TABLE}?collection=${eqVal(collection)}&select=doc`
-    : `${PG_TABLE}?collection=${eqVal(collection)}&id=${eqVal(id)}&select=doc`;
-  if (id != null) return docsOf(await pgRequest('GET', base));
+  if (id != null) {
+    // Point reads use a SQL function with a JSON body, NEVER a URL filter.
+    // Ids are user-supplied and PostgREST treats ',', '.', '(', ')', '"' and
+    // '\\' specially inside eq. values (offline keys contain ':'). Quoting
+    // those values was tried and FAILED against real PostgREST — the live
+    // health probe caught it — so no user-controlled value ever enters a URL.
+    const doc = await pgRequest('POST', 'rpc/mtek_doc_get',
+      { p_collection: collection, p_id: id });
+    return doc && typeof doc === 'object' ? [doc as AnyDoc] : [];
+  }
+  // `collection` is always one of the fixed internal names in
+  // STORAGE_COLLECTIONS (or __health__), i.e. [A-Za-z0-9_]+; plain eq. is safe.
+  const base = `${PG_TABLE}?collection=eq.${enc(collection)}&select=doc`;
   // Supabase PostgREST caps one response at db-max-rows (default 1000). A
   // single GET silently truncated find({}).limit(5000) and updateMany({}).
   // Page with count=exact and stop on Content-Range / a short page.
@@ -231,9 +230,9 @@ async function pgCas(collection: string, id: string,
 }
 
 async function pgDelete(collection: string, id: string) {
-  await pgRequest('DELETE',
-    `${PG_TABLE}?collection=${eqVal(collection)}&id=${eqVal(id)}`,
-    undefined, 'return=minimal');
+  // JSON body RPC for the same reason as pgRows: no id ever reaches a URL.
+  await pgRequest('POST', 'rpc/mtek_doc_delete',
+    { p_collection: collection, p_id: id });
 }
 
 // ---- Mongo query emulation --------------------------------------------------
@@ -784,10 +783,10 @@ async function probeSerialRpc(): Promise<string> {
 /// filter/read, $inc+$set update, sort/limit and delete all work in production.
 async function probeStorageRoundTrip(): Promise<string> {
   const c = new PgCollection('__health__');
-  // Deliberately hostile id: comma, dot, parentheses, quotes and a backslash
-  // are all characters PostgREST treats specially inside `eq.` filters. If
-  // the quoting in eqVal() ever regresses, this real (not mocked) round-trip
-  // fails and the deploy gate refuses to go live.
+  // Deliberately hostile id: comma, dot, parentheses, quotes and a backslash.
+  // These are exactly the characters that broke `eq.` URL filters. Proves on
+  // every deploy that point reads/deletes travel through JSON-body RPCs and
+  // survive arbitrary ids; if that ever regresses the deploy gate fails.
   const id = '__roundtrip__,filter.(probe)"q\\z';
   try {
     await c.insertOne({ _id: id, label: 'probe', n: 1 });
