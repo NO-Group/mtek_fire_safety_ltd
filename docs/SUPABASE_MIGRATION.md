@@ -120,7 +120,8 @@ marked legacy ops tooling, not production.
 
 | Run | Result |
 |---|---|
-| `41791552150`, `41791331876` — later Deploy runs | **success**, all steps |
+| `41795173870` — Deploy @ `bc9e2a4` (real Postgres CRUD gate) | **success**, all 9 steps |
+| `41791552150`, `41791331876` — earlier Deploy runs | **success**, all steps |
 | `41784100593` — Deploy Edge Function @ `2ef19d4` | **success**, all 9 steps (incl. shim test, SQL provisioning, deploy, bundle + serial RPC verification) |
 | `41783875407` — Deploy Edge Function @ `a92ac0c` | **success**, all 9 steps |
 | `41783658235` — Build MFSL Office @ `b7632f5` | **success**, Android 11m11s / Windows 6m37s, `flutter test` passed |
@@ -251,11 +252,28 @@ bootstrap** over a device that still holds cached records:
 No automatic logout, session, or auth behaviour was touched; both regression
 gates still pass.
 
+### Readiness checklist
+
+| Item | Status |
+|---|---|
+| MongoDB / Atlas dependency anywhere in the repo | **removed** (CI asserts it stays gone) |
+| Supabase Postgres schema + atomic serial function | **provisioned and verified** |
+| All 45 `/api/...` routes + JSON shapes | **unchanged** |
+| Real Postgres insert / read / update / filter / delete | **verified live** (`storage_roundtrip:"ok"`) |
+| Server-issued document serials (no offline serials) | **verified live** (`serial_rpc:"ok"`) |
+| Supabase Auth / JWT gate | **verified live** |
+| Always-signed-in (no automatic logout) | **unchanged**, regression gates pass |
+| APK / EXE built from current source | **yes**, rolling `ci` release refreshed 2026-11-04 |
+| Empty cloud snapshot wiping device caches | **guarded** |
+| Business records (products, customers, sales…) | **empty by design — nothing was imported** |
+| Full authenticated in-app walkthrough (sign in → add product → sale → issue document) | **not run** — needs an owner login; CI cannot hold credentials |
+
 ### Still outstanding
 
-1. **Business data.** The store is intentionally empty. Enter records in the
+1. **Business data.** The store is intentionally empty — an exact row-count
+   audit confirmed no records exist in any Supabase table. Enter records in the
    app, or supply a completed `seed/products_seed.txt` / CSV export for a
    one-off idempotent import. Never overwrite existing rows without confirming.
-2. Authenticated end-to-end smoke test of `POST /api/docs/issue` and
-   `GET /api/bootstrap` with a real Supabase JWT (requires an owner login;
-   CI cannot hold credentials).
+2. A signed-in walkthrough on a real device: sign in, add a product, record a
+   sale and issue a document. The server side of each of these is exercised by
+   CI, but only the owner can supply a live JWT for the full client flow.
