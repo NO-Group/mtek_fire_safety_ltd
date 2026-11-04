@@ -163,7 +163,8 @@ async function pgRequest(method: string, path: string, body?: unknown,
 const docsOf = (rows: unknown): AnyDoc[] => Array.isArray(rows)
   ? rows.map((r: any) => r?.doc as AnyDoc).filter(Boolean) : [];
 
-async function pgRows(collection: string, filter?: AnyDoc): Promise<AnyDoc[]> {
+async function pgRows(collection: string, filter?: AnyDoc,
+                      pageSize = 500): Promise<AnyDoc[]> {
   const id = directId(filter);
   if (id != null) {
     // Point reads use a SQL function with a JSON body, NEVER a URL filter.
@@ -181,7 +182,7 @@ async function pgRows(collection: string, filter?: AnyDoc): Promise<AnyDoc[]> {
   // Supabase PostgREST caps one response at db-max-rows (default 1000). A
   // single GET silently truncated find({}).limit(5000) and updateMany({}).
   // Page with count=exact and stop on Content-Range / a short page.
-  const PAGE = 500;
+  const PAGE = pageSize;
   const out: AnyDoc[] = [];
   for (let offset = 0; offset < 100000; offset += PAGE) {
     const res = await pgRaw('GET', `${base}&limit=${PAGE}&offset=${offset}`,
@@ -803,11 +804,23 @@ async function probeStorageRoundTrip(): Promise<string> {
     if (listed.length !== 1) return 'filter/sort failed';
     const del = await c.deleteOne({ _id: id });
     if (del.deletedCount !== 1 || await c.findOne({ _id: id })) return 'delete failed';
+
+    // Prove real PostgREST pagination (count=exact / limit / offset /
+    // Content-Range), not just the mocked shim. Five rows with pageSize=2
+    // forces three GETs and catches the 1000-row cap silently truncating.
+    const pageIds = Array.from({ length: 5 }, (_, i) => `__page__${i}`);
+    for (let i = 0; i < pageIds.length; i++) {
+      await c.insertOne({ _id: pageIds[i], label: 'page', n: i });
+    }
+    const paged = await pgRows('__health__', undefined, 2);
+    if (paged.length !== 5) return `pagination failed: got ${paged.length}/5`;
+    await c.deleteMany({ label: 'page' });
     return 'ok';
   } catch (e) {
     return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 140)}`;
   } finally {
     try { await c.deleteOne({ _id: id }); } catch { /* best-effort cleanup */ }
+    try { await c.deleteMany({ label: 'page' }); } catch { /* best-effort */ }
   }
 }
 
