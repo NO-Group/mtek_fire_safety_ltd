@@ -27,13 +27,15 @@ const checks = [
     name: 'serial books + allocator',
     path: '/health?deep=1',
     ok: (b) => b && b.ok === true && b.serial_rpc === 'ok' &&
+      b.storage_roundtrip === 'ok' &&
       b.serials && typeof b.serials === 'object' && Object.keys(b.serials).length > 0,
-    why: 'deep DB read plus serial_rpc:ok (server-assigned serials only)',
+    why: 'deep DB read, server serials and a real Postgres CRUD round-trip',
   },
   {
     name: 'full bootstrap reads',
     path: '/health?deep=1&full=1',
-    ok: (b) => b && b.ok === true && Number.isFinite(b.bootstrap_bytes),
+    ok: (b) => b && b.ok === true && Number.isFinite(b.bootstrap_bytes) &&
+      b.storage_roundtrip === 'ok',
     why: 'all nine bootstrap collections readable from Supabase Postgres',
   },
   {

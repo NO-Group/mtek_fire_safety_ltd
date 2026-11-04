@@ -1,16 +1,23 @@
 # ============================================================================
 # M-TEK — deploy the data-api Edge Function to Supabase AUTOMATICALLY.
 #
+# SNAPSHOT of .github/workflows/deploy-edge.yml (the authoritative file).
+# Kept byte-for-byte in sync apart from the branch filter. Do NOT copy only
+# part of this file: the SQL bootstrap step is REQUIRED — without it the
+# function has no mtek_docs table and every data route fails.
+#
 # One-time setup (dashboard clicks only — NO bash):
-#   1. Copy this file into .github/workflows/deploy-edge.yml
+#   1. Use .github/workflows/deploy-edge.yml (authoritative) as-is.
 #   2. GitHub repo → Settings → Secrets and variables → Actions →
 #      New repository secret:
 #        SUPABASE_ACCESS_TOKEN  → Supabase dashboard → Account → Access Tokens
 #        SUPABASE_PROJECT_ID    → Supabase dashboard → Project Settings →
 #                                 General → Reference ID (kshuadjcflwlidupnqly)
-#   3. NO Edge Function secrets: the runtime injects SUPABASE_URL and
-#      SUPABASE_SERVICE_ROLE_KEY. MongoDB/MONGODB_URI are retired.
-#   4. Push (or run this workflow) → function goes live:
+#   3. NO Edge Function secrets to add. The runtime injects SUPABASE_URL and
+#      SUPABASE_SERVICE_ROLE_KEY; all data lives in this project's Postgres.
+#      (MONGODB_URI / SUPABASE_SECRET_KEY are NO LONGER used — MongoDB was
+#      retired 2026-11-04 after its Atlas SRV host disappeared from DNS.)
+#   4. Push (or run this workflow) → SQL bootstrap + function go live:
 #        https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/health
 # ============================================================================
 name: Deploy Edge Function
@@ -18,19 +25,125 @@ name: Deploy Edge Function
 on:
   push:
     branches: [main]
-    paths: ['supabase/functions/**', 'supabase/migrations/**']
+    paths: ['supabase/functions/**', 'supabase/migrations/**', '.github/workflows/deploy-edge.yml']
   workflow_dispatch:
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # commit the deploy log back for remote diagnostics
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify the Supabase-Postgres shim contract
+        run: |
+          set -euo pipefail
+          # 43 offline assertions cover every Mongo operator the route
+          # handlers use, plus the atomic serial allocator. No DB needed.
+          node --experimental-strip-types tools/pg_shim_test.mjs
+          if grep -q "npm:mongodb" supabase/functions/data-api/index.ts; then
+            echo "::error::data-api still imports the MongoDB driver"; exit 1
+          fi
+          if grep -q "Deno.env.get('MONGODB_URI')" supabase/functions/data-api/index.ts; then
+            echo "::error::data-api still reads MONGODB_URI"; exit 1
+          fi
+          echo "Postgres-only shim verified"
       - uses: supabase/setup-cli@v1
         with:
           version: latest
-      - name: Deploy data-api function
-        run: supabase functions deploy data-api --no-verify-jwt --yes --project-ref "$SUPABASE_PROJECT_ID"
+      - name: Provision Postgres storage, remove obsolete Auth triggers, verify
+        run: |
+          set -euo pipefail
+          # Creates public.mtek_docs + mtek_next_serial() (the ONLY data
+          # store now), removes every user-defined auth.users trigger, then
+          # requires the SQL result to prove the provisioning and that zero
+          # triggers remain. Never mask this as a successful deployment.
+          SQL=$(cat supabase/migrations/20260908160000_remove_auth_profile_trigger.sql)
+          HTTP=$(curl -sS -o /tmp/sql.json -w '%{http_code}' \
+            -X POST "https://api.supabase.com/v1/projects/${SUPABASE_PROJECT_ID}/database/query" \
+            -H "Authorization: Bearer ${SUPABASE_ACCESS_TOKEN}" \
+            -H "Content-Type: application/json" \
+            --data "$(jq -n --arg query "$SQL" '{query:$query}')")
+          BODY=$(tr '\n' ' ' < /tmp/sql.json | head -c 4000)
+          echo "Management API HTTP $HTTP: $BODY"
+          if ! test "$HTTP" -ge 200 -a "$HTTP" -lt 300; then
+            echo "::error::Auth trigger repair HTTP $HTTP: $BODY"
+            exit 1
+          fi
+          if ! jq -e '.. | objects | select(has("verified")) | .verified == true and .auth_users_user_triggers == 0 and .mtek_docs_ready == true and .mtek_next_serial_ready == true' /tmp/sql.json >/dev/null; then
+            echo "::error::Postgres storage / trigger repair was not verified: $BODY"
+            exit 1
+          fi
         env:
           SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
           SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+      - name: Deploy data-api function
+        run: |
+          set +e
+          # Update the one existing production function in place. Never delete
+          # it or create numbered replacement functions. --yes is required by
+          # Supabase CLI 3.x: without it the CLI demands an interactive
+          # confirmation and aborts with "Nothing was changed" on CI.
+          echo "--- UPDATE existing data-api via CLI ---"
+          supabase functions deploy data-api --no-verify-jwt --yes --project-ref "$SUPABASE_PROJECT_ID" --debug > /tmp/deploy.log 2>&1
+          CODE=$?
+          set -e
+          echo "supabase functions deploy exit code: $CODE"
+          grep -E "No change|Deployed|error|Error" /tmp/deploy.log | tail -6
+          # "No change found" is valid: this workflow updates the one existing
+          # data-api function in place and never deletes/recreates it.
+          exit $CODE
+        env:
+          SUPABASE_ACCESS_TOKEN: ${{ secrets.SUPABASE_ACCESS_TOKEN }}
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+      # VERIFY the deploy actually landed: /health must return ok:true AND
+      # the bundle version baked into index.ts. A past deploy "succeeded"
+      # while the project kept serving a stale bundle, which made every new
+      # route answer "Unknown API route" — this check makes that visible.
+      - name: Verify live bundle version
+        run: |
+          set -euo pipefail
+          WANT='2026-09-19-office-suite1'
+          BODY=""
+          for i in $(seq 1 40); do
+            CODE=$(curl -s -o /tmp/h.json -w '%{http_code}' -A 'mtek-ci-check' "https://${SUPABASE_PROJECT_ID}.supabase.co/functions/v1/data-api/health?deep=1&full=1&poll=${GITHUB_RUN_ID}-$i" || true)
+            BODY=$(cat /tmp/h.json 2>/dev/null || true)
+            echo "try $i (HTTP $CODE): ${BODY:0:160}"
+            case "$BODY" in
+              *cloudflare*|*"Just a moment"*|*challenge*) echo "::error::CDN challenge — runner IP blocked from supabase.co"; break;;
+            esac
+            echo "$BODY" | grep -q "\"version\":\"$WANT\"" && break
+            sleep 6
+          done
+          echo "final /health: $BODY"
+          echo "$BODY" | grep -q '"ok":true' || { echo "::error::/health never returned ok:true — last body: ${BODY:0:120}"; exit 1; }
+          echo "$BODY" | grep -q "\"version\":\"$WANT\"" || { echo "::error::live bundle version is NOT $WANT — last body: ${BODY:0:120}"; exit 1; }
+          # The version marker is unchanged by the Supabase-only migration,
+          # so also require the new storage marker. This stops a stale
+          # MongoDB bundle from ever passing verification again.
+          echo "$BODY" | grep -q '"storage":"supabase-postgres"' || { echo "::error::live bundle is still the MongoDB build — last body: ${BODY:0:120}"; exit 1; }
+          # Prove the authoritative server serial allocator is callable, so
+          # documents can never fall back to a device/local serial.
+          echo "$BODY" | grep -q '"serial_rpc":"ok"' || { echo "::error::server serial allocator is not working — last body: ${BODY:0:120}"; exit 1; }
+          # Exercise insert/read/update/filter/delete against real Postgres.
+          echo "$BODY" | grep -q '"storage_roundtrip":"ok"' || { echo "::error::Postgres CRUD round-trip failed — last body: ${BODY:0:160}"; exit 1; }
+        env:
+          SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
+      # TEMPORARY diagnostics: the Actions log host is unreachable from the
+      # arena sandbox, so attach the CLI log to the rolling "ci" release
+      # instead. Remove once the deploy reliably lands.
+      - name: Record deploy log on the ci release
+        if: always()
+        run: |
+          {
+            echo "deploy run: $GITHUB_RUN_ID  at: $(date -u '+%Y-%m-%d %H:%M:%SZ')  ref: $GITHUB_REF_NAME  sha: $GITHUB_SHA"
+            { echo '--- sql.json ---'; cat /tmp/sql.json 2>/dev/null; echo; cat /tmp/delete.log 2>/dev/null; echo '--- deploy.log ---'; tail -c 24000 /tmp/deploy.log 2>/dev/null; } || echo "(log missing)"
+          } > last-edge-deploy.log
+          gh release view ci >/dev/null 2>&1 || gh release create ci --prerelease -t "MFSL Office - auto builds (rolling)" -n ci
+          gh release upload ci last-edge-deploy.log --clobber
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}

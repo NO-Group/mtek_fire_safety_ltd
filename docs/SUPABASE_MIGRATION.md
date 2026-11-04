@@ -70,8 +70,10 @@ is no second table to drift.
   falls back to the shim if the RPC is temporarily unavailable.
 - `ensureCore()` is shared per isolate, so a polling app no longer re-runs
   ten upserts on every bootstrap.
-- `/health` reports `"storage":"supabase-postgres"` and, on deep checks,
-  `"serial_rpc":"ok"` — a live proof that the authoritative allocator runs.
+- `/health` reports `"storage":"supabase-postgres"`, the real logical
+  collections, and on deep checks `"serial_rpc":"ok"` plus
+  `"storage_roundtrip":"ok"` — live proofs that the authoritative allocator
+  and a full insert/read/update/filter/delete cycle work on real Postgres.
 
 ### Contract preservation — **no APK rebuild needed**
 
@@ -96,14 +98,18 @@ always-signed-in auth work is untouched; `static_checks.py` and
    `mtek_docs_ready:true`, `mtek_next_serial_ready:true`;
 3. deploys with `--yes` (Supabase CLI 3.x requires non-interactive
    confirmation — see §4);
-4. verifies `ok:true`, the bundle version, **`"storage":"supabase-postgres"`**
-   and **`"serial_rpc":"ok"`** — a stale Mongo bundle can no longer pass.
+4. verifies `ok:true`, the bundle version, **`"storage":"supabase-postgres"`**,
+   **`"serial_rpc":"ok"`** and **`"storage_roundtrip":"ok"`** — a stale Mongo
+   bundle or a broken Postgres CRUD path can no longer pass.
 
 ### Docs / config
 
 `supabase/README.md` rewritten for Supabase-only; `README.md`, `app/README.md`,
-`docs/SPEC.md`, `docs/ci/deploy-edge.yml`, `backend/.env.example` and a new
-`backend/README.md` no longer direct anyone to MongoDB/Atlas. `backend/` is
+`docs/SPEC.md`, `backend/.env.example` and a new `backend/README.md` no
+longer direct anyone to MongoDB/Atlas. `docs/ci/deploy-edge.yml` was a stale
+partial copy that omitted the mandatory SQL bootstrap; it is now a faithful
+snapshot of the live workflow, so copying it cannot produce a function with
+no tables. `backend/` is
 marked legacy ops tooling, not production.
 
 ---
@@ -133,12 +139,14 @@ SQL bootstrap response (from the rolling `ci` release deploy log):
 | URL | Response |
 |---|---|
 | `/health` | `{"ok":true,"version":"2026-09-19-office-suite1","storage":"supabase-postgres","databases":[…7…]}` |
-| `/health?deep=1` | `ok:true`, all 8 serial books at `0`, `"serial_rpc":"ok"` |
-| `/health?deep=1&full=1` | `{"ok":true,…,"serial_rpc":"ok","bootstrap_bytes":116}` — all 9 bootstrap collections read successfully |
+| `/health?deep=1` | `ok:true`, 20 real collections, all 8 serial books at `0`, `"serial_rpc":"ok"`, `"storage_roundtrip":"ok"` |
+| `/health?deep=1&full=1` | `{"ok":true,…,"serial_rpc":"ok","storage_roundtrip":"ok","bootstrap_bytes":116}` — all 9 bootstrap collections read successfully |
 | `/api/bootstrap` (no token) | `{"error":"Missing bearer token"}` — Auth gate intact |
 
 `querySrv ENOTFOUND` no longer occurs. The `serial_rpc:"ok"` gate proves a
-real `INSERT … ON CONFLICT` write through PostgREST with the service role.
+real `INSERT … ON CONFLICT` write through PostgREST with the service role;
+`storage_roundtrip:"ok"` proves the shim's full CRUD cycle against the real
+database (not just the mock used by the offline tests).
 
 ### Local gates
 

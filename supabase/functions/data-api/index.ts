@@ -57,13 +57,15 @@ const CORS: Record<string, string> = {
   'Access-Control-Allow-Headers': 'authorization, content-type, apikey',
 };
 
-// ---- section databases (never entangled) ------------------------------------
-const DB = {
-  core: 'mtek_core', inventory: 'mtek_inventory', people: 'mtek_people',
-  billing: 'mtek_billing', mils: 'mtek_mils', documents: 'mtek_documents',
-  audit: 'mtek_audit',
-};
-const SECTION_DBS = Object.values(DB);
+// ---- logical collections inside public.mtek_docs ----------------------------
+// ONE Supabase Postgres table, not seven MongoDB databases. /health reports
+// this for deploy diagnostics; no app reads the field.
+const STORAGE_COLLECTIONS = [
+  'products', 'customers', 'sales', 'transactions', 'invoices', 'receipts',
+  'invoice_payments', 'payment_vouchers', 'stock_adjustments', 'stock_receipts',
+  'logs', 'archive', 'profiles', 'settings', 'serials', 'events',
+  'notifications', 'cloud_files', 'office_documents', 'office_files',
+];
 
 // ============================================================================
 // STORAGE — Supabase Postgres (PostgREST) ONLY. MongoDB/Atlas is RETIRED.
@@ -708,6 +710,36 @@ async function probeSerialRpc(): Promise<string> {
   }
 }
 
+/// Full CRUD round-trip against REAL Supabase Postgres (not the mock used by
+/// tools/pg_shim_test.mjs). Uses a reserved throwaway collection and cleans
+/// up after itself, so it is safe on every deep health poll. Proves insert,
+/// filter/read, $inc+$set update, sort/limit and delete all work in production.
+async function probeStorageRoundTrip(): Promise<string> {
+  const c = new PgCollection('__health__');
+  const id = '__roundtrip__';
+  try {
+    await c.insertOne({ _id: id, label: 'probe', n: 1 });
+    const found = await c.findOne({ _id: id });
+    if (!found || found.label !== 'probe') return 'insert/read failed';
+    const upd = await c.updateOne(
+      { _id: id, n: { $gte: 1 } },
+      { $inc: { n: 2 }, $set: { label: 'updated' } });
+    const after = await c.findOne({ _id: id });
+    if (!upd.modifiedCount || Number(after?.n) !== 3 || after?.label !== 'updated') {
+      return 'update failed';
+    }
+    const listed = await c.find({ label: 'updated' }).sort({ n: -1 }).limit(5).toArray();
+    if (listed.length !== 1) return 'filter/sort failed';
+    const del = await c.deleteOne({ _id: id });
+    if (del.deletedCount !== 1 || await c.findOne({ _id: id })) return 'delete failed';
+    return 'ok';
+  } catch (e) {
+    return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 140)}`;
+  } finally {
+    try { await c.deleteOne({ _id: id }); } catch { /* best-effort cleanup */ }
+  }
+}
+
 // ---- router -----------------------------------------------------------------
 Deno.serve(async (req: Request) => {
   if (req.method === 'OPTIONS') return new Response('ok', { headers: CORS });
@@ -746,13 +778,15 @@ Deno.serve(async (req: Request) => {
             sales: sales.map(({ customer_signature: _s, ...r }) => r), mils, adjustments };
           return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
             serial_rpc: await probeSerialRpc(),
+            storage_roundtrip: await probeStorageRoundTrip(),
             bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
         }
         return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
-          databases: SECTION_DBS, serials: await peekSerials(),
-          serial_rpc: await probeSerialRpc() });
+          collections: STORAGE_COLLECTIONS, serials: await peekSerials(),
+          serial_rpc: await probeSerialRpc(),
+          storage_roundtrip: await probeStorageRoundTrip() });
       }
-      return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, databases: SECTION_DBS });
+      return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, collections: STORAGE_COLLECTIONS });
     }
 
     // ---- public auth: email + password sign-in (Supabase GoTrue proxy) ----
@@ -901,7 +935,7 @@ Deno.serve(async (req: Request) => {
         const msg = String((created as Record<string, unknown>).msg ?? (created as Record<string, unknown>).error_description ?? (created as Record<string, unknown>).error ?? '');
         const duplicate = createRes.status === 422 || /already.*(registered|exists)/i.test(msg);
         if (duplicate) {
-          // Recover an orphaned Auth user left by an earlier Mongo profile
+          // Recover an orphaned Auth user left by an earlier profile
           // failure: prove ownership with the supplied password, then finish
           // creating the missing profile instead of permanently blocking signup.
           const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {

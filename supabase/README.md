@@ -90,8 +90,10 @@ https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/health
 ```
 
 should return `"ok":true`, `"storage":"supabase-postgres"` and the bundle
-version. Add `?deep=1` to also read the serial counters, or
-`?deep=1&full=1` to exercise all nine bootstrap collections (what CI does).
+version. Add `?deep=1` to also read the serial counters and exercise a real
+Postgres insert/read/update/filter/delete round-trip
+(`"storage_roundtrip":"ok"`), or `?deep=1&full=1` to exercise all nine
+bootstrap collections (what CI does).
 `/api/bootstrap` without a bearer token must answer `Missing bearer token`,
 which proves Supabase Auth is healthy.
 
