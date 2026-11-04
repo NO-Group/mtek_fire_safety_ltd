@@ -18,6 +18,7 @@ second database and no external DB secret.
 | `public.mtek_next_serial(text)` | Atomic paper-book serial allocator (`INSERT … ON CONFLICT DO UPDATE … RETURNING`). Serials are only ever issued by the server — never from a device. |
 | `public.mtek_cas_update(text,text,jsonb,jsonb)` | Compare-and-swap so concurrent stock decrements cannot lose each other (MongoDB `$inc` parity). |
 | `public.mtek_doc_get(text,text)` / `mtek_doc_delete(text,text)` | Point reads/deletes by JSON body — no user-supplied id is ever put in a PostgREST URL filter. |
+| `public.mtek_cas_upsert(text,text,jsonb,jsonb)` | Atomic insert-or-update so `$setOnInsert` / `$max` / the serial fallback are not last-writer-wins. |
 
 Both are created **idempotently** by
 `supabase/migrations/20260908160000_remove_auth_profile_trigger.sql`, which
@@ -48,9 +49,9 @@ optional (the CEO is also locked by email).
 
 **3. Push a change under `supabase/functions/**`.** The workflow:
 
-1. runs 51 offline assertions over the Postgres storage shim
+1. runs 53 offline assertions over the Postgres storage shim
    (`tools/pg_shim_test.mjs`) and asserts no Mongo import / `MONGODB_URI`,
-2. provisions `mtek_docs`, all four SQL RPCs (verified by exact signature),
+2. provisions `mtek_docs`, all five SQL RPCs (verified by exact signature),
    and removes obsolete Auth triggers,
 3. deploys `data-api` in place (`--no-verify-jwt --yes`),
 4. verifies `health?deep=1&full=1` returns `ok:true`, the expected bundle
@@ -103,7 +104,11 @@ read past PostgREST's 1000-row cap — or `?deep=1&full=1` to exercise all nine
 bootstrap collections (what CI does). See
 `docs/SUPABASE_MIGRATION.md` §7 for the defects this scrutiny found.
 `/api/bootstrap` without a bearer token must answer `Missing bearer token`,
-which proves Supabase Auth is healthy.
+which proves Supabase Auth is healthy. `/health` also publishes
+`app_version`, `app_build` and installer URLs so installed APK/MSIX builds can
+check for a newer release (the repo is private, so the Releases API is not
+anonymously readable). Keep `APP_VERSION` in `index.ts` in sync with
+`app/pubspec.yaml`; both build scripts fail on drift.
 
 ## Updating later
 

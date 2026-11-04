@@ -127,6 +127,8 @@ marked legacy ops tooling, not production.
 
 | Run | Result |
 |---|---|
+| `41890953879` — Deploy @ `b9bbdc0` (v0.4.0+7, payment idempotency, atomic upserts) | **success**, all 10 steps |
+| `41890953864` — Build MFSL Office @ `b9bbdc0` (fresh APK / MSIX / portable) | **success**, Android 9m22s / Windows 5m53s, `flutter test` passed |
 | `41884279119` — Deploy @ `19a6459` (final, with live pagination proof) | **success**, all 10 steps |
 | `41883792270` — Deploy @ `c3b4047` (first fully green E2E smoke test) | **success**, all 10 steps |
 | `41883215374` — Deploy @ `e626225` | failed at the SQL step (§7, PostgreSQL 42P13) |
@@ -159,6 +161,7 @@ naive `count(*) = 4` readiness check was wrong (§7).
 | `/health` | `{"ok":true,"version":"2026-09-19-office-suite1","storage":"supabase-postgres","collections":[…20…]}` |
 | `/health?deep=1` | `ok:true`, 20 real collections, all 8 serial books at `0`, `"serial_rpc":"ok"`, `"storage_roundtrip":"ok"` |
 | `/health?deep=1&full=1` | `{"ok":true,…,"serial_rpc":"ok","storage_roundtrip":"ok","bootstrap_bytes":116}` — all 9 bootstrap collections read successfully |
+| `/health?deep=1?v=0407` (current) | `ok:true`, `storage:"supabase-postgres"`, **`"app_version":"0.4.0+7"`, `"app_build":7`** plus release URLs, 20 collections, all 8 serial books `0`, `"serial_rpc":"ok"`, `"storage_roundtrip":"ok"` |
 | `/api/bootstrap` (no token) | `{"error":"Missing bearer token"}` — Auth gate intact |
 
 `querySrv ENOTFOUND` no longer occurs. The `serial_rpc:"ok"` gate proves a
@@ -195,7 +198,8 @@ no `__health__` or smoke rows, and all 8 serial books are back at `0`.
 ```
 static checks passed: braces balanced, imports resolve, assets exist, no emojis, no placeholders
 session checks passed: no background logout, dual-write restore, boot gate, guarded vault, single-flight refresh
-51 checks passed   (tools/pg_shim_test.mjs)
+53 checks passed   (tools/pg_shim_test.mjs)
+app/test/app_update_test.dart — version parsing/comparison (flutter test, in CI)
 ```
 
 ---
@@ -300,14 +304,16 @@ gates still pass.
 | MongoDB / Atlas dependency anywhere in the repo | **removed** (CI asserts it stays gone) |
 | Supabase Postgres schema + atomic serial function | **provisioned and verified** |
 | All 50 `/api/...` routes + JSON shapes (45 switch + 5 public auth) | **unchanged** |
-| Real Postgres insert / read / update / filter / delete | **verified live** (`storage_roundtrip:"ok"`) |
+| Real Postgres insert / read / update / filter / delete / paged read / atomic upsert | **verified live** (`storage_roundtrip:"ok"`) |
 | Server-issued document serials (no offline serials) | **verified live** (`serial_rpc:"ok"`) |
 | Supabase Auth / JWT gate | **verified live** |
 | Always-signed-in (no automatic logout) | **unchanged**, regression gates pass |
-| APK / EXE built from current source | **yes**, rolling `ci` release refreshed 2026-11-04 |
+| APK / EXE built from current source | **yes, v0.4.0+7**, rolling `ci` release refreshed 2026-11-04 18:55–18:59Z |
+| In-app update check (public `/health` marker + download links) | **added**, with a non-blocking startup prompt and Settings → Check for updates |
+| Client/server version drift (Android vs Windows vs Edge) | **prevented**: both build scripts assert pubspec == `APP_VERSION` |
 | Empty cloud snapshot wiping device caches | **guarded** |
 | Business records (products, customers, sales…) | **empty by design — nothing was imported** |
-| Authenticated server flow (signup → bootstrap → product write/read → document issue → history) | **verified in CI** with a real JWT, `41884279119` — self-cleaning |
+| Authenticated server flow (signup → bootstrap → product write/read → invoice payment + replay → document issue → history) | **verified in CI** with a real JWT, `41890953879` — self-cleaning |
 | Full signed-in walkthrough on an owner device (Flutter UI → sale → PDF) | **not run** — needs the owner's own login and a physical device |
 
 ### Still outstanding
@@ -319,9 +325,12 @@ gates still pass.
 2. A signed-in walkthrough on a real device: sign in, add a product, record a
    sale and issue a document. The server side is now exercised by CI with a
    real JWT, but only the owner can validate the Flutter UI on their device.
-3. Optional cleanup: the rolling `ci` release still carries three stale
-   September assets (`MFSL-Inventory-portable.zip`, `probe-mongo.txt`,
-   `probe.txt`). Use `MFSL-Office-portable.zip` (2026-11-04).
+3. Optional (cosmetic): Android's OS `versionCode` is the CI run number
+   (strictly increasing for in-place upgrades) while the logical build shown
+   in the app / compared by the updater is `+7`. They are intentionally
+   different. When bumping a release, update **both** `app/pubspec.yaml` and
+   `APP_VERSION`/`APP_BUILD` in `index.ts`; the build scripts fail fast if
+   they drift.
 
 ---
 
@@ -391,3 +400,83 @@ PostgREST upsert, not CAS. That affects `$setOnInsert` / `$max` in the legacy
 offline-replay path (`/api/sync/import`), which the owner's `offline_docs=no`
 decision de-emphasises; authoritative document serials come from the atomic
 `mtek_next_serial` RPC, so they are unaffected.
+
+---
+
+## 8. Second scrutiny round and the v0.4.0+7 build (2026-11-04)
+
+The owner asked to keep scrutinising **and** to build a new version that can
+update. They chose both meanings of "update": record updates must work, and
+the app must be able to check for its own updates.
+
+### More real defects found
+
+| # | Defect | Fix |
+|---|---|---|
+| 1 | `AppStore.payInvoice()` mutated the local invoice, generated a **locally numbered receipt** and persisted transactions/receipts even when `/api/invoices/pay` failed or the server was unreachable. The device said "paid" while Supabase said "unpaid" — the opposite of the server-authoritative `recordSale()`. | Now throws before any local mutation unless the server confirms. The UI already catches and shows "Payment could not be recorded". |
+| 2 | `POST /api/invoices/pay` had **no idempotency key**, while `ApiClient` replays a POST once after a 401/token refresh — a replay could charge an invoice twice. | Deterministic client `issue_key` (`PAY-<no>-<balance>-<amount>`); server returns the original receipt with `duplicate:true`. Proven live: one 400 payment, not 800 (`41890953879`). |
+| 3 | `ci/build-windows.ps1` passed **no `--dart-define=APP_VERSION`**, so Windows showed the stale `0.1.0+1` fallback while Android showed the real version — which would have broken update comparison. | Both build scripts read `app/pubspec.yaml`, assert it equals the Edge Function's `APP_VERSION`, and bake in `--build-name`, `--build-number` and `APP_VERSION`. |
+| 4 | The residual limitation from §7 — **upserts were last-writer-wins** — was left open. It affects `$setOnInsert`, `$max` and `nextSerial()`'s fallback. | SQL `mtek_cas_upsert` (`INSERT … ON CONFLICT DO UPDATE … WHERE d.doc = p_expected`) plus `pgCasUpsert` and a re-read/retry loop. Closed. |
+| 5 | `AppInfo.version` fallback was `0.1.0+1` while `pubspec.yaml` said `0.3.0+6`. | Bumped to `0.4.0+7` everywhere, added a parsed `buildNumber`. |
+
+Also: the rolling `ci` release still exposed three stale September assets
+(`MFSL-Inventory-portable.zip`, `probe-mongo.txt`, `probe.txt`) that could be
+mistaken for the current build. They were removed; only the fresh 2026-11-04
+APK, MSIX, portable ZIP and two logs remain.
+
+### How the in-app update check works
+
+The GitHub repo is **private**, so an installed app cannot query the Releases
+API without a token. Instead `data-api` publishes a public, no-JWT marker on
+`/health`:
+
+```json
+{"app_version":"0.4.0+7","app_build":7,
+ "app_release_url":"https://github.com/NO-Group/mtek_fire_safety_ltd/releases/tag/ci",
+ "app_apk_url":"…/releases/download/ci/MFSL.Inventory.apk",
+ "app_windows_url":"…/releases/download/ci/MFSL.Inventory.Setup.msix"}
+```
+
+- `AppUpdateService` (dependency-free) reads it via the public `/health`;
+  `AppUpdateInfo` compares `app_build` with `AppInfo.buildNumber`.
+- One-shot post-frame check on sign-in shows an "Update available" dialog with
+  a **Download** button (opens the platform installer URL). It never gates
+  boot, never touches the session, never signs anyone out, and all network
+  errors are swallowed silently.
+- Settings → About → **Check for updates** gives a manual check for every role.
+- `app/test/app_update_test.dart` covers parsing, comparison and URL choice;
+  `flutter test` ran green in build `41890953864`.
+- The deploy gate asserts live `app_version == app/pubspec.yaml`, and both
+  build scripts fail fast on drift.
+
+**Honest scope of "update":** the app *detects* a newer build and opens the
+correct installer. It does **not** silently download and install an APK/MSIX —
+that needs `REQUEST_INSTALL_PACKAGES`/platform installers and a signed-in
+GitHub browser session (private repo). Installing still requires the owner's
+tap. Future releases only need: bump `pubspec.yaml`, bump `APP_VERSION`/
+`APP_BUILD` in `index.ts`, push (both workflows rebuild and redeploy).
+
+### Evidence for this round
+
+- Deploy `41890953879` — all 10 steps green; `mtek_rpc_ready:true`,
+  `mtek_rpc_list` now includes `mtek_cas_upsert`; `auth_users:3`,
+  `mtek_docs:10` (9 serials + 1 settings), no smoke rows.
+- Authenticated E2E log: signup → bootstrap → `/api/me` → product write/read
+  → **invoice payment idempotent (one 400 payment, not 800)** →
+  `POST /api/docs/issue` server serial 1 → idempotent re-issue →
+  history/changes/notifications → cleanup `[]` → PASSED.
+- Build `41890953864` — Android 9m22s / Windows 5m53s, `flutter test` green.
+  Fresh `ci` assets: `MFSL.Inventory.apk` 68,285,217 B (18:59:02Z),
+  `MFSL.Inventory.Setup.msix` 24,281,423 B (18:55:28Z),
+  `MFSL-Office-portable.zip` 67,499,734 B (18:55:29Z).
+- Live `/health?deep=1` returns `app_version:"0.4.0+7"`, `app_build:7`,
+  `serial_rpc:"ok"`, `storage_roundtrip:"ok"`, all serial books `0`.
+- Local gates: 53 shim checks, static/session checks, esbuild, js-yaml,
+  `bash -n`, `node --check`, 50/50 `/api` routes unchanged.
+
+### Still not proven
+
+- The full Flutter UI walkthrough on the owner's own phone/PC, including
+  the new update dialog.
+- Two physical devices racing the same stock row or the same upsert.
+- Silent/background install (deliberately out of scope, above).
