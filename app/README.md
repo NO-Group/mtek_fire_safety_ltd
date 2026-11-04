@@ -11,6 +11,16 @@ installation never re-seeds or overwrites the cloud catalogue:
 - **Stock → Add product** (name, category, cost, selling price, quantity,
   reorder level, unit, service toggle).
 
+## Staying signed in
+
+A user stays signed in until they tap **Sign out** — there is no inactivity
+timeout and no JWT-expiry logout. The session is stored in two places (the OS
+credential vault and the app-private `mtek_session.json`), so a wiped Android
+Keystore, an offline start or a rejected token refresh can never drop a user
+on the login screen; the workspace stays open with the local cache instead.
+See [`docs/SESSION_PERSISTENCE.md`](../docs/SESSION_PERSISTENCE.md) for the
+full write-up and the device test plan.
+
 ## Install the app (no local build needed)
 Every push to `main` that touches the app — and every manual run of
 **Actions → Build MFSL Office (APK + EXE)** — publishes fresh installers to
