@@ -125,20 +125,16 @@ revoke all on function public.mtek_doc_get(text, text)
   from public, anon, authenticated;
 grant execute on function public.mtek_doc_get(text, text) to service_role;
 
+-- NOTE: keep RETURNS void. This function was first deployed with void;
+-- CREATE OR REPLACE cannot change a return type (PostgreSQL 42P13).
 create or replace function public.mtek_doc_delete(p_collection text, p_id text)
-returns integer
-language plpgsql
+returns void
+language sql
 security definer
 set search_path = public
 as $$
-declare
-  n integer;
-begin
   delete from public.mtek_docs
    where collection = p_collection and id = p_id;
-  get diagnostics n = row_count;
-  return n;
-end;
 $$;
 revoke all on function public.mtek_doc_delete(text, text)
   from public, anon, authenticated;
