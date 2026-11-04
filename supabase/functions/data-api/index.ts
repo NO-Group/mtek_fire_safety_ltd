@@ -114,6 +114,16 @@ const PG_URL = `${SUPABASE_URL}/rest/v1`;
 const newId = () => new ObjectId().toString();
 const enc = (v: string) => encodeURIComponent(v);
 
+/// PostgREST parses `eq.` filter values itself. A raw id containing a comma,
+/// dot, parenthesis or quote (offline keys contain ':'; product codes may
+/// contain '.') can be misparsed and match the wrong row — or none. Wrapping
+/// the value in double quotes keeps every character literal. %22 decodes to a
+/// literal quote in the query string before PostgREST sees it.
+function eqVal(v: string): string {
+  const escaped = v.replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  return `eq.%22${encodeURIComponent(escaped)}%22`;
+}
+
 function idOf(v: unknown): string | null {
   if (typeof v === 'string' && v) return v;
   if (v instanceof ObjectId) return v.toString();
@@ -131,8 +141,8 @@ function directId(filter?: AnyDoc): string | null {
   return keys.length === 1 && keys[0] === '_id' ? idOf(filter._id) : null;
 }
 
-async function pgRequest(method: string, path: string, body?: unknown,
-                         prefer = ''): Promise<any> {
+async function pgRaw(method: string, path: string, body?: unknown,
+                     prefer = ''): Promise<Response> {
   if (!SERVICE_ROLE) throw new Error('data-api has no service-role key — cannot reach Supabase Postgres');
   const headers: Record<string, string> = {
     apikey: SERVICE_ROLE,
@@ -144,36 +154,85 @@ async function pgRequest(method: string, path: string, body?: unknown,
     method, headers,
     body: body === undefined ? undefined : JSON.stringify(body),
   });
-  const text = await res.text();
   if (!res.ok) {
+    const text = await res.text();
     throw new Error(`Supabase Postgres ${method} ${path.split('?')[0]} → ${res.status}: ${text.slice(0, 240)}`);
   }
+  return res;
+}
+
+async function pgRequest(method: string, path: string, body?: unknown,
+                         prefer = ''): Promise<any> {
+  const res = await pgRaw(method, path, body, prefer);
+  const text = await res.text();
   if (!text.trim()) return null;
   try { return JSON.parse(text); } catch { return null; }
 }
 
+// deno-lint-ignore no-explicit-any
+const docsOf = (rows: unknown): AnyDoc[] => Array.isArray(rows)
+  ? rows.map((r: any) => r?.doc as AnyDoc).filter(Boolean) : [];
+
 async function pgRows(collection: string, filter?: AnyDoc): Promise<AnyDoc[]> {
   const id = directId(filter);
-  const q = id == null
-    ? `${PG_TABLE}?collection=eq.${enc(collection)}&select=doc`
-    : `${PG_TABLE}?collection=eq.${enc(collection)}&id=eq.${enc(id)}&select=doc`;
-  const rows = await pgRequest('GET', q);
-  return Array.isArray(rows)
-    // deno-lint-ignore no-explicit-any
-    ? rows.map((r: any) => r.doc as AnyDoc).filter(Boolean)
-    : [];
+  const base = id == null
+    ? `${PG_TABLE}?collection=${eqVal(collection)}&select=doc`
+    : `${PG_TABLE}?collection=${eqVal(collection)}&id=${eqVal(id)}&select=doc`;
+  if (id != null) return docsOf(await pgRequest('GET', base));
+  // Supabase PostgREST caps one response at db-max-rows (default 1000). A
+  // single GET silently truncated find({}).limit(5000) and updateMany({}).
+  // Page with count=exact and stop on Content-Range / a short page.
+  const PAGE = 500;
+  const out: AnyDoc[] = [];
+  for (let offset = 0; offset < 100000; offset += PAGE) {
+    const res = await pgRaw('GET', `${base}&limit=${PAGE}&offset=${offset}`,
+                            undefined, 'count=exact');
+    const text = await res.text();
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(text); } catch { /* empty body */ }
+    const page = docsOf(parsed);
+    out.push(...page);
+    const range = res.headers.get('content-range') ?? '';
+    const total = Number(range.split('/')[1] ?? '');
+    if (page.length < PAGE) break;
+    if (Number.isFinite(total) && out.length >= total) break;
+  }
+  return out;
 }
 
 async function pgPut(collection: string, id: string, doc: AnyDoc) {
-  // Upsert on the (collection, id) primary key. Using POST for writes avoids
-  // fragile URL filters and makes every write idempotent by construction.
+  // Upsert on the (collection, id) primary key. Used for inserts and upserts;
+  // updates go through pgCas() so concurrent writers cannot lose each other.
   await pgRequest('POST', PG_TABLE,
     { collection, id, doc }, 'resolution=merge-duplicates,return=minimal');
 }
 
+async function pgCas(collection: string, id: string,
+                     expected: AnyDoc, next: AnyDoc): Promise<boolean> {
+  // Compare-and-swap in ONE SQL statement: the UPDATE only lands if the row
+  // still holds exactly the document we read. A null result means another
+  // device won the race, so the caller re-reads and retries. This restores
+  // the atomicity Mongo's $inc gave stock decrements and serial counters.
+  try {
+    const r = await pgRequest('POST', 'rpc/mtek_cas_update',
+      { p_collection: collection, p_id: id, p_expected: expected, p_next: next });
+    const v = Array.isArray(r) ? r[0] : r;
+    return !(v === null || v === undefined || v === false);
+  } catch (e) {
+    // Only degrade when the RPC genuinely does not exist (SQL not applied
+    // yet). A real DB/network error must surface — silently downgrading to a
+    // plain write would hide lost updates.
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/mtek_cas_update|could not find the function|does not exist|PGRST202|\b404\b/i.test(msg)) throw e;
+    console.error('mtek_cas_update not installed, using non-atomic write:', msg);
+    await pgPut(collection, id, next);
+    return true;
+  }
+}
+
 async function pgDelete(collection: string, id: string) {
   await pgRequest('DELETE',
-    `${PG_TABLE}?collection=eq.${enc(collection)}&id=eq.${enc(id)}`,
+    `${PG_TABLE}?collection=${eqVal(collection)}&id=${eqVal(id)}`,
     undefined, 'return=minimal');
 }
 
@@ -283,6 +342,13 @@ function compareValues(a: unknown, b: unknown): number {
   if (a == null) return -1;
   if (b == null) return 1;
   if (typeof a === 'number' && typeof b === 'number') return a - b;
+  // A number imported as a JSON string must still sort numerically
+  // ('10' after '9', not before it). ISO timestamps stay lexicographic.
+  if (typeof a === 'string' && typeof b === 'string' &&
+      a.trim() !== '' && b.trim() !== '' &&
+      Number.isFinite(Number(a)) && Number.isFinite(Number(b))) {
+    return Number(a) - Number(b);
+  }
   const x = a instanceof ObjectId ? a.toString() : String(a);
   const y = b instanceof ObjectId ? b.toString() : String(b);
   return x < y ? -1 : x > y ? 1 : 0;
@@ -400,34 +466,37 @@ class PgCollection {
     await pgPut(this.name, id, full);
     return { acknowledged: true, insertedId: id };
   }
-  async updateOne(filter: AnyDoc, update: AnyDoc,
-                  options: { upsert?: boolean } = {}) {
-    const rows = await pgRows(this.name, filter);
-    const existing = rows.find(r => matchDoc(r, filter));
-    if (!existing) {
-      if (!options.upsert) return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
-      const id = directId(filter) ?? newId();
-      const doc: AnyDoc = { _id: id };
-      applyUpdate(doc, update, true);
-      doc._id = id;
-      await pgPut(this.name, id, doc);
-      return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: id };
-    }
+  private async casWrite(existing: AnyDoc, update: AnyDoc): Promise<AnyDoc | null> {
     const id = idOf(existing._id) ?? String(existing._id);
     const next: AnyDoc = structuredClone(existing);
     applyUpdate(next, update, false);
     next._id = id;
-    await pgPut(this.name, id, next);
-    return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+    return await pgCas(this.name, id, existing, next) ? next : null;
+  }
+  async updateOne(filter: AnyDoc, update: AnyDoc,
+                  options: { upsert?: boolean } = {}) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const rows = await pgRows(this.name, filter);
+      const existing = rows.find(r => matchDoc(r, filter));
+      if (!existing) {
+        if (!options.upsert) return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+        const id = directId(filter) ?? newId();
+        const doc: AnyDoc = { _id: id };
+        applyUpdate(doc, update, true);
+        doc._id = id;
+        await pgPut(this.name, id, doc);
+        return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: id };
+      }
+      if (await this.casWrite(existing, update)) {
+        return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+      }
+    }
+    throw new Error('Concurrent update conflict — please retry');
   }
   async updateMany(filter: AnyDoc, update: AnyDoc) {
     const rows = (await pgRows(this.name, filter)).filter(r => matchDoc(r, filter));
     for (const row of rows) {
-      const id = idOf(row._id) ?? String(row._id);
-      const next: AnyDoc = structuredClone(row);
-      applyUpdate(next, update, false);
-      next._id = id;
-      await pgPut(this.name, id, next);
+      await this.updateOne({ _id: row._id }, update);
     }
     return { matchedCount: rows.length, modifiedCount: rows.length };
   }
@@ -445,23 +514,22 @@ class PgCollection {
   }
   async findOneAndUpdate(filter: AnyDoc, update: AnyDoc,
                          options: { returnDocument?: string; upsert?: boolean } = {}) {
-    const rows = await pgRows(this.name, filter);
-    const existing = rows.find(r => matchDoc(r, filter));
-    if (!existing) {
-      if (!options.upsert) return null;
-      const id = directId(filter) ?? newId();
-      const doc: AnyDoc = { _id: id };
-      applyUpdate(doc, update, true);
-      doc._id = id;
-      await pgPut(this.name, id, doc);
-      return options.returnDocument === 'before' ? null : doc;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const rows = await pgRows(this.name, filter);
+      const existing = rows.find(r => matchDoc(r, filter));
+      if (!existing) {
+        if (!options.upsert) return null;
+        const id = directId(filter) ?? newId();
+        const doc: AnyDoc = { _id: id };
+        applyUpdate(doc, update, true);
+        doc._id = id;
+        await pgPut(this.name, id, doc);
+        return options.returnDocument === 'before' ? null : doc;
+      }
+      const next = await this.casWrite(existing, update);
+      if (next) return options.returnDocument === 'before' ? existing : next;
     }
-    const id = idOf(existing._id) ?? String(existing._id);
-    const next: AnyDoc = structuredClone(existing);
-    applyUpdate(next, update, false);
-    next._id = id;
-    await pgPut(this.name, id, next);
-    return options.returnDocument === 'before' ? existing : next;
+    throw new Error('Concurrent update conflict — please retry');
   }
 }
 
@@ -716,7 +784,11 @@ async function probeSerialRpc(): Promise<string> {
 /// filter/read, $inc+$set update, sort/limit and delete all work in production.
 async function probeStorageRoundTrip(): Promise<string> {
   const c = new PgCollection('__health__');
-  const id = '__roundtrip__';
+  // Deliberately hostile id: comma, dot, parentheses, quotes and a backslash
+  // are all characters PostgREST treats specially inside `eq.` filters. If
+  // the quoting in eqVal() ever regresses, this real (not mocked) round-trip
+  // fails and the deploy gate refuses to go live.
+  const id = '__roundtrip__,filter.(probe)"q\\z';
   try {
     await c.insertOne({ _id: id, label: 'probe', n: 1 });
     const found = await c.findOne({ _id: id });

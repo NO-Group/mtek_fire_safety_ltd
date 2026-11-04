@@ -78,6 +78,36 @@ $$;
 revoke all on function public.mtek_next_serial(text) from public, anon, authenticated;
 grant execute on function public.mtek_next_serial(text) to service_role;
 
+-- Compare-and-swap for document updates. The Edge Function reads a row,
+-- applies $set/$inc/etc. in JS, then calls this function: the UPDATE only
+-- lands if the stored document is STILL exactly the one it read. A null
+-- result means a concurrent writer won the race and the caller retries.
+-- This restores the atomicity MongoDB's $inc gave stock decrements.
+create or replace function public.mtek_cas_update(
+  p_collection text, p_id text, p_expected jsonb, p_next jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v jsonb;
+begin
+  update public.mtek_docs
+     set doc = p_next, written_at = now()
+   where collection = p_collection
+     and id = p_id
+     and doc = p_expected
+  returning doc into v;
+  return v;
+end;
+$$;
+revoke all on function public.mtek_cas_update(text, text, jsonb, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.mtek_cas_update(text, text, jsonb, jsonb)
+  to service_role;
+
 -- Exact row counts for every public table. pg_class.reltuples is -1 until a
 -- table has been ANALYZEd, so it cannot answer "does Supabase already hold
 -- business data?". This read-only helper gives the deploy log real numbers.
@@ -157,6 +187,10 @@ SELECT json_build_object(
     (select count(*) > 0 from pg_proc p
      join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and p.proname = 'mtek_next_serial'),
+  'mtek_cas_ready',
+    (select count(*) > 0 from pg_proc p
+     join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and p.proname = 'mtek_cas_update'),
   -- One-time inventory of this Supabase project. The deploy workflow writes
   -- the full SQL response into the rolling ci release log, so the team can
   -- see whether any business data already lives in Postgres (and in which

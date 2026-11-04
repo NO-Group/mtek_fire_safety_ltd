@@ -2,7 +2,8 @@
 // supabase/functions/data-api/index.ts. Deno is not installed in every
 // environment, so this harness extracts the shim block, imports it with
 // Node's built-in TypeScript stripping, and drives it against a mock
-// PostgREST — asserting every Mongo operator the ~50 route handlers use.
+// PostgREST — asserting every Mongo operator the ~50 route handlers use,
+// plus pagination, quoted filter values and compare-and-swap retries.
 //
 // Run:  node --experimental-strip-types tools/pg_shim_test.mjs
 // No npm packages required.
@@ -10,8 +11,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { pathToFileURL } from 'node:url';
-import { fileURLToPath } from 'node:url';
+import { pathToFileURL, fileURLToPath } from 'node:url';
 
 // Extract exactly the storage layer from the Edge Function, inject the two
 // runtime constants, and export the internals we want to exercise. Keeping
@@ -24,14 +24,29 @@ const end = src.indexOf(marker) + marker.length;
 if (start < 0 || end < marker.length) throw new Error('Could not find the Postgres shim in index.ts');
 const block = src.slice(start, end);
 const header = "const SUPABASE_URL = 'http://pg.mock';\nconst SERVICE_ROLE = 'test-service-key';\n";
-const exports = "\nexport { ObjectId, PgCollection, coll, collection, pgRequest, pgRows, matchDoc, applyUpdate };\n";
+const exports = "\nexport { ObjectId, PgCollection, coll, collection, pgRequest, pgRows, pgCas, eqVal, matchDoc, applyUpdate };\n";
 const shimPath = path.join(os.tmpdir(), 'mtek_pg_shim.ts');
 fs.writeFileSync(shimPath, header + block + exports);
 
 const store = new Map();          // `${collection}|${id}` -> doc
 const serials = new Map();        // type -> last_used
 const key = (c, id) => `${c}|${id}`;
-const eq = (v) => (v && v.startsWith('eq.') ? v.slice(3) : v);
+
+// PostgREST percent-decodes the query once, so eq.%22a%2Cb%22 arrives as
+// eq."a,b" — strip the quotes and unescape embedded \" and \\.
+const eq = (v) => {
+  if (!v) return v;
+  let x = v.startsWith('eq.') ? v.slice(3) : v;
+  if (x.startsWith('"') && x.endsWith('"')) {
+    x = x.slice(1, -1).replace(/\\"/g, '"').replace(/\\\\/g, '\\');
+  }
+  return x;
+};
+const canon = (v) => JSON.stringify(v);
+
+// When set, the next CAS call simulates a concurrent writer winning the
+// race before our UPDATE lands.
+let raceOnce = false;
 
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(url);
@@ -47,14 +62,40 @@ globalThis.fetch = async (url, opts = {}) => {
     serials.set(p_type, n);
     return new Response(JSON.stringify(n), { status: 200 });
   }
+  if (u.pathname.endsWith('/rpc/mtek_cas_update')) {
+    const b = JSON.parse(opts.body);
+    const k = key(b.p_collection, b.p_id);
+    const cur = store.get(k);
+    if (raceOnce) {
+      const r = raceOnce; raceOnce = null;
+      // Another device committed an increment first.
+      const patched = { ...cur };
+      patched[r.field] = Number(cur?.[r.field] ?? 0) + r.delta;
+      store.set(k, patched);
+      return new Response('null', { status: 200 });
+    }
+    if (!cur || canon(cur) !== canon(b.p_expected)) {
+      return new Response('null', { status: 200 });
+    }
+    store.set(k, b.p_next);
+    return new Response(JSON.stringify(b.p_next), { status: 200 });
+  }
   if (!u.pathname.endsWith('/mtek_docs')) throw new Error('unexpected URL ' + url);
   const collection = eq(u.searchParams.get('collection'));
   const id = u.searchParams.has('id') ? eq(u.searchParams.get('id')) : null;
   if (opts.method === 'GET') {
-    const rows = [...store.entries()]
+    let rows = [...store.entries()]
       .filter(([k]) => k.startsWith(collection + '|') && (id == null || k.endsWith('|' + id)))
       .map(([, doc]) => ({ doc }));
-    return new Response(JSON.stringify(rows), { status: 200 });
+    const total = rows.length;
+    const limit = Number(u.searchParams.get('limit') ?? '0');
+    const offset = Number(u.searchParams.get('offset') ?? '0');
+    if (limit) rows = rows.slice(offset, offset + limit);
+    // PostgREST returns Content-Range when Prefer: count=exact is used.
+    return new Response(JSON.stringify(rows), {
+      status: 200,
+      headers: { 'Content-Range': `${offset}-${offset + rows.length - 1}/${total}` },
+    });
   }
   if (opts.method === 'POST') {
     const body = JSON.parse(opts.body);
@@ -69,7 +110,7 @@ globalThis.fetch = async (url, opts = {}) => {
 };
 
 const {
-  ObjectId, coll, pgRequest,
+  ObjectId, coll, pgRequest, eqVal,
 } = await import(pathToFileURL(shimPath).href);
 
 let passed = 0;
@@ -87,6 +128,8 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   ok('ObjectId generates a 24-hex server id', /^[0-9a-f]{24}$/.test(oid.toString()));
   ok('ObjectId parses an existing hex', new ObjectId('A'.repeat(24)).toString() === 'a'.repeat(24));
   ok('ObjectId rejects junk', (() => { try { new ObjectId('nope'); return false; } catch { return true; } })());
+  ok('eqVal quotes and escapes the filter value',
+    eqVal('a,b."c"\\d') === 'eq.%22a%2Cb.%5C%22c%5C%22%5C%5Cd%22');
 
   // --- insert / findOne / find / sort / limit -----------------------------
   const products = await coll.products();
@@ -100,13 +143,42 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   ok('findOne(ObjectId) matches a hex id',
     (await products.findOne({ _id: new ObjectId(auto.insertedId) }))?.name === 'auto id');
   const sorted = await products.find({}).sort({ name: 1 }).limit(3).toArray();
-  // Mongo's default binary collation sorts uppercase before lowercase,
-  // which the shim reproduces (B < Z < a).
+  // Mongo's default binary collation sorts uppercase before lowercase (B<Z<a).
   ok('sort ascending + limit', sorted.length === 3 && sorted[0].name === 'Beta hose'
     && sorted[1].name === 'Zebra nozzle' && sorted[2].name === 'abc extinguisher');
   const desc = await products.find({}).sort({ updated_at: -1 }).limit(1).toArray();
   ok('sort descending', desc[0].updated_at === '2026-01-03');
   ok('find({}).toArray() returns every row', (await products.find({}).toArray()).length === 4);
+
+  // --- numeric strings must sort numerically, not lexicographically -------
+  const nums = await coll.adjustments();
+  await nums.insertOne({ _id: 'n1', n: '9' });
+  await nums.insertOne({ _id: 'n2', n: '10' });
+  const numSorted = await nums.find({}).sort({ n: 1 }).toArray();
+  ok('numeric strings sort 9 before 10', numSorted[0].n === '9' && numSorted[1].n === '10');
+  await nums.deleteMany({});
+
+  // --- ids with PostgREST-reserved characters -----------------------------
+  const tricky = 'dev:c:F,001.a("q")\\z';
+  const weird = await coll.customers();
+  await weird.insertOne({ _id: tricky, name: 'Reserved chars' });
+  ok('id containing , . ( ) " : \\ survives a targeted lookup',
+    (await weird.findOne({ _id: tricky }))?.name === 'Reserved chars');
+  ok('and survives updateOne + deleteOne',
+    (await weird.updateOne({ _id: tricky }, { $set: { name: 'Renamed' } })).modifiedCount === 1
+    && (await weird.findOne({ _id: tricky }))?.name === 'Renamed'
+    && (await weird.deleteOne({ _id: tricky })).deletedCount === 1);
+
+  // --- pagination past PostgREST's db-max-rows ---------------------------
+  const big = await coll.audit();
+  for (let i = 0; i < 1203; i++) await big.insertOne({ _id: 'e' + i, at: String(i) });
+  ok('find({}) pages past the 1000-row PostgREST cap',
+    (await big.find({}).toArray()).length === 1203);
+  ok('find({}).limit(5000) is not silently truncated',
+    (await big.find({}).limit(5000).toArray()).length === 1203);
+  ok('updateMany reaches every page',
+    (await big.updateMany({}, { $set: { seen: true } })).matchedCount === 1203);
+  await big.deleteMany({});
 
   // --- $regex / $options / $ne / $lt / $gte / $exists ---------------------
   const rx = await products.find({
@@ -131,6 +203,12 @@ const ok = (label, v) => check(label, () => assert.ok(v));
     && (await products.findOne({ _id: 'p1' })).updated_at === 'x');
   ok('updateOne reports matchedCount/modifiedCount', inc.matchedCount === 1 && inc.modifiedCount === 1);
   ok('updateOne on a miss reports 0', (await products.updateOne({ _id: 'ghost' }, { $set: { a: 1 } })).matchedCount === 0);
+  // CAS: a concurrent writer wins once; the shim must re-read and retry so
+  // neither increment is lost (1 -> 2 by the other writer -> 3 by us).
+  raceOnce = { field: 'qty_on_hand', delta: 1 };
+  await products.updateOne({ _id: 'p1' }, { $inc: { qty_on_hand: 1 } });
+  ok('compare-and-swap retry prevents a lost concurrent $inc',
+    (await products.findOne({ _id: 'p1' })).qty_on_hand === 10);
 
   // --- $expr with $add/$gte and with $lte field comparison ----------------
   const stockGuard = await products.updateOne(
