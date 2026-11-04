@@ -90,8 +90,16 @@ class AppStore extends ChangeNotifier {
       // records silently lost.
       final clean = await _uploadOfflineData();
       if (clean) {
+        final localHasData = await _localFilesHaveData();
         loadedAny = await _loadRemote();
-        if (loadedAny) {
+        if (loadedAny && localHasData && !_hasAnyData) {
+          // A brand-new / empty Supabase store must NEVER discard records
+          // this device still holds locally. Fall through to _loadLocal()
+          // instead, and leave the cache files untouched.
+          _clearAll();
+          loadedAny = false;
+          lastSyncError = _emptyCloudMessage;
+        } else if (loadedAny) {
           await _markAllKnown();
         } else {
           _clearAll(); // partial server data must not mix with the local files
@@ -432,17 +440,23 @@ class AppStore extends ChangeNotifier {
       await _uploadOfflineData();
       exhaustedHistory.clear();
       // load into the live lists but keep a snapshot to roll back on failure
+      final hadLocalData = _hasAnyData;
       final snap = (
         List.of(products), List.of(customers), List.of(sales), List.of(transactions),
         List.of(receipts), List.of(invoices), List.of(milsLogs), List.of(adjustments), List.of(docHistory),
       );
       _clearAll();
       final ok = await _loadRemote();
-      if (!ok) {
+      // An EMPTY successful snapshot is just as dangerous as a failed one:
+      // persisting it would overwrite this device's cached business records.
+      // Roll back and skip _persistAll() so the local cache files survive.
+      if (!ok || (hadLocalData && !_hasAnyData)) {
         _clearAll();
         products.addAll(snap.$1); customers.addAll(snap.$2); sales.addAll(snap.$3);
         transactions.addAll(snap.$4); receipts.addAll(snap.$5); invoices.addAll(snap.$6);
         milsLogs.addAll(snap.$7); adjustments.addAll(snap.$8); docHistory.addAll(snap.$9);
+        if (ok) lastSyncError = _emptyCloudMessage;
+        notifyListeners();
         return false;
       }
       lastServerSync = DateTime.now();
@@ -468,6 +482,34 @@ class AppStore extends ChangeNotifier {
     milsLogs.clear();
     adjustments.clear();
     docHistory.clear();
+  }
+
+  // ---- empty-cloud safety net ---------------------------------------------
+  // Owner directive 2026-11-04: Supabase alone is the backend. The new
+  // Postgres store starts EMPTY (MongoDB was cut off, nothing was imported).
+  // refreshRemote() replaces the live lists with the server snapshot and then
+  // writes them to disk, so without this guard the first successful sync after
+  // the migration could wipe records still cached on a device.
+  static const _emptyCloudMessage =
+      'Cloud store is empty — local records kept. Enter or import data in the app first.';
+
+  bool get _hasAnyData => products.isNotEmpty ||
+      customers.isNotEmpty || sales.isNotEmpty || transactions.isNotEmpty ||
+      receipts.isNotEmpty || invoices.isNotEmpty || milsLogs.isNotEmpty ||
+      adjustments.isNotEmpty || docHistory.isNotEmpty;
+
+  static const _localDataFiles = [
+    'products', 'customers', 'sales', 'transactions', 'receipts',
+    'invoices', 'mils_logs', 'adjustments', 'doc_history',
+  ];
+
+  /// At boot the live lists are still empty, so check the cache files
+  /// directly before deciding whether an empty cloud snapshot is acceptable.
+  Future<bool> _localFilesHaveData() async {
+    for (final f in _localDataFiles) {
+      if ((await _readList(f)).isNotEmpty) return true;
+    }
+    return false;
   }
 
   /// Pushes the three headline figures onto the Android home-screen widget.

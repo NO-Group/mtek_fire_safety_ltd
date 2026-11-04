@@ -114,6 +114,7 @@ marked legacy ops tooling, not production.
 
 | Run | Result |
 |---|---|
+| `41791552150`, `41791331876` — later Deploy runs | **success**, all steps |
 | `41784100593` — Deploy Edge Function @ `2ef19d4` | **success**, all 9 steps (incl. shim test, SQL provisioning, deploy, bundle + serial RPC verification) |
 | `41783875407` — Deploy Edge Function @ `a92ac0c` | **success**, all 9 steps |
 | `41783658235` — Build MFSL Office @ `b7632f5` | **success**, Android 11m11s / Windows 6m37s, `flutter test` passed |
@@ -191,13 +192,62 @@ confirmation):**
 > bootstrap could overwrite that device's local cache. Nothing has been
 > imported, overwritten or seeded by this change.
 
+---
+
+## 6. Follow-up — the cut is complete, and the empty store is safe
+
+### Every MongoDB trace removed
+
+The three legacy Atlas ops scripts (`seed-mongo.js`, `verify-connections.js`,
+`verify-live.js`) and the `mongodb` npm dependency were **deleted**. They were
+replaced with a dependency-free `backend/scripts/verify-supabase.js` that
+checks `/health`, `/health?deep=1`, `/health?deep=1&full=1` and the Auth gate.
+Stale MongoDB/Atlas references were removed from app comments,
+`backend/.env.example`, `README.md` and `docs/SPEC.md`. The only remaining
+mentions are **negative assertions** in the deploy workflow (which fail the
+build if `npm:mongodb` or `MONGODB_URI` ever return) and historical notes in
+this document.
+
+The deploy workflow now also triggers on `supabase/migrations/**`; previously a
+SQL-only change silently skipped deployment.
+
+### Exact Supabase database inventory (from the deploy SQL verification)
+
+`public.mtek_table_counts()` reports **actual row counts**:
+
+| Table | Rows |
+|---|---|
+| `products`, `customers`, `sales`, `sale_items`, `invoices`, `invoice_items`, `invoice_payments`, `receipts`, `financial_transactions`, `issued_documents`, `stock_adjustments`, `mils_logs`, `mils_photos`, `notifications`, `notification_reads`, `audit_events` | **0** |
+| `app_settings` | 1 |
+| `profiles` | 1 |
+| `serial_books` | 6 |
+| `mtek_docs` | 10 (9 serial counters + 1 settings — created by this migration) |
+| `auth.users` | 3 |
+
+**Conclusion:** there is no business data anywhere in Supabase either. The
+`00` counters are now accurate — they are no longer a symptom of a broken
+backend. Data will appear as soon as records are entered in the app (or a
+catalogue/export is imported). Nothing was imported or overwritten.
+
+### Empty-cloud safety net (client)
+
+`app/lib/data/store.dart` now refuses to persist an **empty successful
+bootstrap** over a device that still holds cached records:
+
+- `init()` falls back to `_loadLocal()` when local cache files have data but
+  the cloud snapshot is empty;
+- `refreshRemote()` rolls back to its in-memory snapshot and skips
+  `_persistAll()` in the same situation, setting a clear `lastSyncError`;
+- a fresh device with no cache still starts normally with an empty store.
+
+No automatic logout, session, or auth behaviour was touched; both regression
+gates still pass.
+
 ### Still outstanding
 
-1. **Where is the real business data?** (device cache / completed seed file /
-   export / start fresh and re-enter). Ask the owner before anything is
-   imported or overwritten.
-2. Authenticated end-to-end smoke test of `POST /api/docs/issue` and a
+1. **Business data.** The store is intentionally empty. Enter records in the
+   app, or supply a completed `seed/products_seed.txt` / CSV export for a
+   one-off idempotent import. Never overwrite existing rows without confirming.
+2. Authenticated end-to-end smoke test of `POST /api/docs/issue` and
    `GET /api/bootstrap` with a real Supabase JWT (requires an owner login;
    CI cannot hold credentials).
-3. Optional: a client-side guard so an empty server snapshot can never replace
-   a non-empty device cache (would require an APK rebuild).
