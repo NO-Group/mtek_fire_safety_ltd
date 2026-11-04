@@ -826,32 +826,42 @@ async function probeSerialRpc(): Promise<string> {
 /// filter/read, $inc+$set update, sort/limit and delete all work in production.
 async function probeStorageRoundTrip(): Promise<string> {
   const c = new PgCollection('__health__');
+  // Every deep-health poll gets its OWN nonce. Two overlapping polls (CI's
+  // health gate plus a manual check) previously shared these fixed ids: one
+  // poll's finally/deleteMany removed the other's page rows and produced a
+  // spurious "pagination failed: got 4/5", which could fail a good deploy.
+  const nonce = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const probeLabel = `probe-${nonce}`;
+  const upLabel = `updated-${nonce}`;
+  const upsertLabel = `upsert-${nonce}`;
+  const pageLabel = `page-${nonce}`;
   // Deliberately hostile id: comma, dot, parentheses, quotes and a backslash.
   // These are exactly the characters that broke `eq.` URL filters. Proves on
   // every deploy that point reads/deletes travel through JSON-body RPCs and
   // survive arbitrary ids; if that ever regresses the deploy gate fails.
-  const id = '__roundtrip__,filter.(probe)"q\\z';
+  const id = `__roundtrip__,filter.(probe)"q\\z-${nonce}`;
+  const upId = `__upsert_probe__-${nonce}`;
+  const pageIds = Array.from({ length: 5 }, (_, i) => `__page__${nonce}-${i}`);
   try {
-    await c.insertOne({ _id: id, label: 'probe', n: 1 });
+    await c.insertOne({ _id: id, label: probeLabel, n: 1 });
     const found = await c.findOne({ _id: id });
-    if (!found || found.label !== 'probe') return 'insert/read failed';
+    if (!found || found.label !== probeLabel) return 'insert/read failed';
     const upd = await c.updateOne(
       { _id: id, n: { $gte: 1 } },
-      { $inc: { n: 2 }, $set: { label: 'updated' } });
+      { $inc: { n: 2 }, $set: { label: upLabel } });
     const after = await c.findOne({ _id: id });
-    if (!upd.modifiedCount || Number(after?.n) !== 3 || after?.label !== 'updated') {
+    if (!upd.modifiedCount || Number(after?.n) !== 3 || after?.label !== upLabel) {
       return 'update failed';
     }
-    const listed = await c.find({ label: 'updated' }).sort({ n: -1 }).limit(5).toArray();
+    const listed = await c.find({ label: upLabel }).sort({ n: -1 }).limit(5).toArray();
     if (listed.length !== 1) return 'filter/sort failed';
     const del = await c.deleteOne({ _id: id });
     if (del.deletedCount !== 1 || await c.findOne({ _id: id })) return 'delete failed';
 
     // Prove the atomic upsert RPC (used by $setOnInsert, $max and the
     // nextSerial() fallback) works on real Postgres — not just the mock.
-    const upId = '__upsert_probe__';
     const up = await c.updateOne({ _id: upId },
-      { $setOnInsert: { v: 1, label: 'upsert' } }, { upsert: true });
+      { $setOnInsert: { v: 1, label: upsertLabel } }, { upsert: true });
     if (up.upsertedCount !== 1) return 'atomic upsert failed';
     const upDoc = await c.findOne({ _id: upId });
     if (Number(upDoc?.v) !== 1) return 'atomic upsert readback failed';
@@ -860,20 +870,22 @@ async function probeStorageRoundTrip(): Promise<string> {
     // Prove real PostgREST pagination (count=exact / limit / offset /
     // Content-Range), not just the mocked shim. Five rows with pageSize=2
     // forces three GETs and catches the 1000-row cap silently truncating.
-    const pageIds = Array.from({ length: 5 }, (_, i) => `__page__${i}`);
+    // Only OUR nonce-tagged rows are counted, so a concurrent poll's rows
+    // cannot change the result; pgRows still fetches every page.
     for (let i = 0; i < pageIds.length; i++) {
-      await c.insertOne({ _id: pageIds[i], label: 'page', n: i });
+      await c.insertOne({ _id: pageIds[i], label: pageLabel, n: i });
     }
     const paged = await pgRows('__health__', undefined, 2);
-    if (paged.length !== 5) return `pagination failed: got ${paged.length}/5`;
-    await c.deleteMany({ label: 'page' });
+    const mine = pageIds.filter(pid => paged.some(r => String(r._id) === pid));
+    if (mine.length !== 5) return `pagination failed: got ${mine.length}/5`;
+    await c.deleteMany({ label: pageLabel });
     return 'ok';
   } catch (e) {
     return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 140)}`;
   } finally {
     try { await c.deleteOne({ _id: id }); } catch { /* best-effort cleanup */ }
-    try { await c.deleteOne({ _id: '__upsert_probe__' }); } catch { /* best-effort */ }
-    try { await c.deleteMany({ label: 'page' }); } catch { /* best-effort */ }
+    try { await c.deleteOne({ _id: upId }); } catch { /* best-effort */ }
+    try { await c.deleteMany({ label: pageLabel }); } catch { /* best-effort */ }
   }
 }
 

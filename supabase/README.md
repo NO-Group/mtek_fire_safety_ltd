@@ -115,7 +115,7 @@ anonymously readable). Keep `APP_VERSION` in `index.ts` in sync with
 `tools/api_contract.json` lists the **complete** 50-route API surface.
 `tools/contract_audit.py` cross-checks it against the Edge Function, the Dart
 client, the SQL migration/RPC grants, the shim operators, all version markers
-and both CI workflows — 40 checks, any failure stops the build. It runs as step
+and both CI workflows — 41 checks, any failure stops the build. It runs as step
 1 of `deploy-edge.yml` and step 0 of `ci/build-android.sh`. The deploy E2E also
 dispatches 47 of the 50 routes live with a real JWT; the 3 skipped
 routes are the only ones that would write on an empty body, each with a

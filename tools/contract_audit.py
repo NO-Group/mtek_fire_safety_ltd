@@ -212,6 +212,11 @@ check('every GET probe that needs a query parameter declares one',
 check('live health probe covers hostile ids, paging and atomic upsert',
       all(s in idx for s in ['__roundtrip__,filter.(probe)', "pgRows('__health__', undefined, 2)",
                              '__upsert_probe__', 'pagination failed']))
+check('deep-health probe is concurrency-safe (per-invocation nonce)',
+      all(s in idx for s in ['const nonce = crypto.randomUUID()',
+                             'const pageLabel = `page-${nonce}`',
+                             'pageIds.filter(pid => paged.some(',
+                             'deleteMany({ label: pageLabel })']))
 
 # --------------------------------------------------------------- 6. versions
 ver = re.search(r'^version:\s*(\S+)', pubspec, re.M)
