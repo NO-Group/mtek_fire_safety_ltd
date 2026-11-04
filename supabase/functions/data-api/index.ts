@@ -685,8 +685,27 @@ async function nextSerial(type: string): Promise<number> {
 async function peekSerials(): Promise<Record<string, number>> {
   const rows = await (await coll.serials()).find({}).toArray();
   const out: Record<string, number> = {};
-  for (const r of rows) if (r._id !== 'seeded') out[String(r._id)] = Number(r.last_used ?? 0);
+  // '__health_probe__' is a reserved throwaway counter used only to prove
+  // the atomic allocator is reachable; never expose it to the apps.
+  for (const r of rows) {
+    const k = String(r._id);
+    if (k !== 'seeded' && !k.startsWith('__')) out[k] = Number(r.last_used ?? 0);
+  }
   return out;
+}
+
+/// Live proof that POST /api/docs/issue can obtain a SERVER-assigned serial.
+/// Uses a reserved counter so it never consumes a real paper-book number.
+/// nextSerial() also has a non-atomic fallback, so this makes a broken RPC
+/// visible instead of silently downgrading serial uniqueness.
+async function probeSerialRpc(): Promise<string> {
+  try {
+    const v = await pgRequest('POST', 'rpc/mtek_next_serial', { p_type: '__health_probe__' });
+    const n = Number(Array.isArray(v) ? v[0] : v);
+    return Number.isFinite(n) && n > 0 ? 'ok' : 'unexpected response';
+  } catch (e) {
+    return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 120)}`;
+  }
 }
 
 // ---- router -----------------------------------------------------------------
@@ -725,9 +744,13 @@ Deno.serve(async (req: Request) => {
           const payload = { products, customers, txns,
             receipts: receipts.map(({ customer_signature: _s, ...r }) => r), invoices, docs,
             sales: sales.map(({ customer_signature: _s, ...r }) => r), mils, adjustments };
-          return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
+          return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
+            serial_rpc: await probeSerialRpc(),
+            bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
         }
-        return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, databases: SECTION_DBS, serials: await peekSerials() });
+        return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
+          databases: SECTION_DBS, serials: await peekSerials(),
+          serial_rpc: await probeSerialRpc() });
       }
       return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, databases: SECTION_DBS });
     }

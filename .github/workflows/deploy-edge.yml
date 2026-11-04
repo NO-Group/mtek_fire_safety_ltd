@@ -120,6 +120,9 @@ jobs:
           # so also require the new storage marker. This stops a stale
           # MongoDB bundle from ever passing verification again.
           echo "$BODY" | grep -q '"storage":"supabase-postgres"' || { echo "::error::live bundle is still the MongoDB build — last body: ${BODY:0:120}"; exit 1; }
+          # Prove the authoritative server serial allocator is callable, so
+          # documents can never fall back to a device/local serial.
+          echo "$BODY" | grep -q '"serial_rpc":"ok"' || { echo "::error::server serial allocator is not working — last body: ${BODY:0:120}"; exit 1; }
         env:
           SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
       # TEMPORARY diagnostics: the Actions log host is unreachable from the
