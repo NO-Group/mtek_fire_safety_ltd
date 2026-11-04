@@ -79,9 +79,11 @@ jobs:
         run: |
           set +e
           # Update the one existing production function in place. Never delete
-          # it or create numbered replacement functions.
+          # it or create numbered replacement functions. --yes is required by
+          # Supabase CLI 3.x: without it the CLI demands an interactive
+          # confirmation and aborts with "Nothing was changed" on CI.
           echo "--- UPDATE existing data-api via CLI ---"
-          supabase functions deploy data-api --no-verify-jwt --project-ref "$SUPABASE_PROJECT_ID" --debug > /tmp/deploy.log 2>&1
+          supabase functions deploy data-api --no-verify-jwt --yes --project-ref "$SUPABASE_PROJECT_ID" --debug > /tmp/deploy.log 2>&1
           CODE=$?
           set -e
           echo "supabase functions deploy exit code: $CODE"
