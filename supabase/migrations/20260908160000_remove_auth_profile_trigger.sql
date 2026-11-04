@@ -126,13 +126,19 @@ revoke all on function public.mtek_doc_get(text, text)
 grant execute on function public.mtek_doc_get(text, text) to service_role;
 
 create or replace function public.mtek_doc_delete(p_collection text, p_id text)
-returns void
-language sql
+returns integer
+language plpgsql
 security definer
 set search_path = public
 as $$
+declare
+  n integer;
+begin
   delete from public.mtek_docs
    where collection = p_collection and id = p_id;
+  get diagnostics n = row_count;
+  return n;
+end;
 $$;
 revoke all on function public.mtek_doc_delete(text, text)
   from public, anon, authenticated;
@@ -169,6 +175,10 @@ revoke all on function public.mtek_table_counts() from public, anon, authenticat
 
 -- Ask PostgREST to pick up the new table / RPC immediately. Supabase also
 -- installs a DDL-watch event trigger, so this is belt-and-braces.
+-- A failed deploy can leave a scratch row behind; the probe collection is
+-- not business data, so clear it on every bootstrap.
+delete from public.mtek_docs where collection = '__health__';
+
 notify pgrst, 'reload schema';
 
 -- ---------------------------------------------------------------------------
@@ -221,11 +231,18 @@ SELECT json_build_object(
     (select count(*) > 0 from pg_proc p
      join pg_namespace n on n.oid = p.pronamespace
      where n.nspname = 'public' and p.proname = 'mtek_cas_update'),
+  -- Exact signature checks (not a row count: an overload or a stale
+  -- signature would make count(*) = 4 misleading).
   'mtek_rpc_ready',
-    (select count(*) = 4 from pg_proc p
-     join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public' and p.proname in
-       ('mtek_next_serial','mtek_cas_update','mtek_doc_get','mtek_doc_delete')),
+    (to_regprocedure('public.mtek_next_serial(text)') is not null and
+     to_regprocedure('public.mtek_cas_update(text,text,jsonb,jsonb)') is not null and
+     to_regprocedure('public.mtek_doc_get(text,text)') is not null and
+     to_regprocedure('public.mtek_doc_delete(text,text)') is not null),
+  'mtek_rpc_list',
+    (select coalesce(json_agg(p.proname || '(' ||
+               pg_get_function_identity_arguments(p.oid) || ')' order by 1), '[]'::json)
+     from pg_proc p join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and p.proname like 'mtek%'),
   -- One-time inventory of this Supabase project. The deploy workflow writes
   -- the full SQL response into the rolling ci release log, so the team can
   -- see whether any business data already lives in Postgres (and in which
