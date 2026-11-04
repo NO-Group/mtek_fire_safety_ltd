@@ -149,6 +149,7 @@ SHA="${GITHUB_SHA:-local}"
 REF="${GITHUB_REF_NAME:-local}"
 {
   echo "Auto build \`${SHA:0:7}\` ($REF), $(date -u '+%Y-%m-%d %H:%M UTC')."
+  echo "Version \`${PUB_VERSION}\` | Android versionCode \`${ANDROID_VERSION_CODE}\` | commit \`${SHA}\` | run \`${GITHUB_RUN_NUMBER:-local}\`."
   echo ""
   echo "These assets are RAW files - GitHub never re-zips release assets, so there is"
   echo "nothing to extract and no \"password protected\" errors. Ever."
