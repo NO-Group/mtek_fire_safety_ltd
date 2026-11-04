@@ -169,7 +169,12 @@ class MtekApp extends StatelessWidget {
       home: AnimatedBuilder(
         animation: Listenable.merge([AuthStore.instance, AppStore.instance]),
         builder: (context, _) {
-          if (!AppStore.instance.isLoaded) {
+          // Wait for BOTH the local data load AND the session restore before
+          // deciding anything about sign-in state. Rendering LoginScreen as
+          // soon as isLoaded flipped true used to flash the login screen on
+          // every launch, and made it permanent whenever restore hit a slow
+          // network or a storage error.
+          if (!AppStore.instance.isLoaded || !AuthStore.instance.bootReady) {
             return const _BootScreen();
           }
           return AuthStore.instance.isSignedIn ? const AppShell() : const LoginScreen();
@@ -193,15 +198,14 @@ class _BootScreenState extends State<_BootScreen> {
   void initState() {
     super.initState();
     // AppStore.init() first (creates the RestClient/ApiClient the session
-    // restore needs), THEN silently try to resume a saved session from the
-    // last app run before deciding whether to show the login screen — this
-    // is what keeps the user signed in across app exits (owner directive
-    // 2026-09-01; previously every restart forced a fresh sign-in).
-    AppStore.instance.init().then((_) async {
-      await AuthStore.instance.restoreSession();
+    // restore needs), THEN silently resume the saved session from the last
+    // app run. bootstrap() is idempotent: theme/preference rebuilds recreate
+    // this widget, but the restore must never run twice — a second exchange
+    // would consume the same rotating refresh token and kill the session.
+    unawaited(AppStore.instance.bootstrap().then((_) async {
       if (mounted) await PermissionGate.enforce(context);
       AuthStore.instance.ping();
-    });
+    }));
   }
 
   @override

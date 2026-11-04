@@ -105,6 +105,37 @@ class AppStore extends ChangeNotifier {
     pushHomeWidgetStats();
   }
 
+  /// Resolves the boot gate even when the local load hit an unexpected error.
+  /// An empty workspace is always preferable to a splash screen that never
+  /// finishes (and looks exactly like a broken sign-in).
+  void markLoaded() {
+    if (_loaded) return;
+    _loaded = true;
+    notifyListeners();
+  }
+
+  Future<void>? _bootstrapFuture;
+
+  /// One-time boot pipeline, safe to call from a rebuilt splash screen.
+  /// Theme/preference changes rebuild the widget tree, but the boot work
+  /// (local load, then session restore) must run EXACTLY ONCE: a second
+  /// restore would exchange the same rotating refresh token twice.
+  Future<void> bootstrap() => _bootstrapFuture ??= _doBootstrap();
+
+  Future<void> _doBootstrap() async {
+    try {
+      await init();
+      await AuthStore.instance.restoreSession();
+    } catch (error) {
+      debugPrint('boot pipeline (non-fatal): $error');
+    } finally {
+      // Even an unexpected failure must resolve the splash screen; a stuck
+      // boot is just as disruptive as a surprise login screen.
+      markLoaded();
+      AuthStore.instance.markBootReady();
+    }
+  }
+
   Future<List<dynamic>> _readList(String key) async {
     final raw = await localRead(key);
     if (raw == null || raw.isEmpty) return const [];
@@ -377,8 +408,11 @@ class AppStore extends ChangeNotifier {
         // HTTP 520 can be produced before the function executes when an old
         // session JWT still contains legacy oversized Auth metadata. Refresh
         // through the public body-based endpoint, adopt its repaired token,
-        // then retry the authoritative read once.
-        await AuthStore.instance.restoreSession();
+        // then retry the authoritative read once. Use the refresh path (NOT
+        // restoreSession): a full boot restore here would re-read storage,
+        // re-run the identity bootstrap and rotate the token a second time
+        // while the 8s poll is active.
+        await AuthStore.instance.forceRefreshSession();
         ok = await refreshRemote(manual: true);
       }
       return ok;

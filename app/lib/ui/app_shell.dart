@@ -6,6 +6,7 @@ import '../core/theme.dart';
 import '../core/widget_bridge.dart';
 import '../data/auth_store.dart';
 import '../data/store.dart';
+import 'reconnect_dialog.dart';
 import 'screens/cloud_documents_screen.dart';
 import 'screens/customers_screen.dart';
 import 'screens/delivery_notes_screen.dart';
@@ -158,9 +159,11 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       // miss changes made by the CEO or another member of staff.
       unawaited(AppStore.instance.refreshRemote());
     });
-    // Access JWTs are short-lived. Check every 30 minutes while the app stays
-    // open, refreshing only when less than five minutes remain.
-    _sessionTimer = Timer.periodic(const Duration(minutes: 30), (_) {
+    // Access JWTs are short-lived. Check every 5 minutes while the app stays
+    // open (refreshing only when less than five minutes remain). The old
+    // 30-minute interval left a window where a device that never fired a
+    // resume event kept an expired JWT for most of the hour.
+    _sessionTimer = Timer.periodic(const Duration(minutes: 5), (_) {
       unawaited(AuthStore.instance.ensureFreshSession());
     });
     // Jump to a screen requested by a home-widget tap / launcher shortcut.
@@ -239,14 +242,75 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
       // Every page re-renders whenever the store changes (local edit OR a
       // background refresh from the server), not just the notification badge.
       body: AnimatedBuilder(
-        animation: AppStore.instance,
+        animation: Listenable.merge([AppStore.instance, AuthStore.instance]),
         // Return a fresh screen widget so Flutter actually rebuilds its data
         // reads after cloud restore/sync; reusing the canonical const instance
         // caused Insights, Summary and other pages to retain pre-install values.
-        builder: (context, _) => liveBody(),
+        builder: (context, _) => Column(
+          children: [
+            // Non-blocking only. A session that cannot be refreshed keeps the
+            // user inside the workspace with their cached data; it must NEVER
+            // replace the shell with the login screen.
+            if (AuthStore.instance.sessionNeedsReconnect) _reconnectBanner(),
+            Expanded(child: liveBody()),
+          ],
+        ),
       ),
       bottomNavigationBar: useBottomBar ? _bottomBar() : null,
     );
+  }
+
+  Widget _reconnectBanner() {
+    // Two short rows rather than one long one: on a 360dp phone three inline
+    // items plus two buttons would squeeze the message to a single word.
+    return Material(
+      color: Mtek.gold500.withValues(alpha: .14),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(14, 8, 8, 0),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.stretch,
+          children: [
+            const Row(
+              children: [
+                Icon(Icons.cloud_off_outlined, size: 18, color: Mtek.navy800),
+                SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    'Working offline — saved work is safe. Cloud sync resumes automatically.',
+                    style: TextStyle(fontSize: 11.5, color: Mtek.navy800),
+                  ),
+                ),
+              ],
+            ),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => unawaited(_retryConnection()),
+                  child: const Text('Retry'),
+                ),
+                TextButton(
+                  onPressed: () => unawaited(showReconnectDialog(context)),
+                  child: const Text('Sign in again'),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Future<void> _retryConnection() async {
+    final ok = await AuthStore.instance.forceRefreshSession();
+    if (ok) await AppStore.instance.refreshRemote(manual: true);
+    if (!mounted) return;
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(
+      content: Text(ok
+          ? 'Reconnected — syncing your data'
+          : 'Still offline — your work stays saved on this device.'),
+    ));
   }
 
   PreferredSizeWidget _appBar(Destination dest) {

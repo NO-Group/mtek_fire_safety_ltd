@@ -59,7 +59,11 @@ class ApiClient {
     required String path,
     Map<String, dynamic>? body,
   }) async {
-    if (_tokenExpiresSoon) await _refreshOnce();
+    // With no bearer token at all (e.g. the workspace was restored offline
+    // from the cached identity), try a refresh BEFORE sending an
+    // unauthenticated request. Otherwise every 8-second poll would first get
+    // a pointless 401 and only then attempt to reconnect.
+    if (_cleanToken == null || _tokenExpiresSoon) await _refreshOnce();
     var response = await impl.httpJson(
       method: method, url: '$baseUrl$path', headers: _headers(), body: body);
     if (response?.status == 401 && await _refreshOnce()) {
