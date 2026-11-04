@@ -104,23 +104,32 @@ class _CustomersScreenState extends State<CustomersScreen> {
         actions: [
           TextButton(onPressed: () => Navigator.pop(context), child: const Text('Cancel')),
           FilledButton(
-            onPressed: () {
+            onPressed: () async {
+              // Capture these BEFORE the await: addCustomer now waits for the
+              // server, so no BuildContext is touched across the async gap.
+              final nav = Navigator.of(context);
+              final messenger = ScaffoldMessenger.of(context);
               final phoneError = internationalPhoneError(phone.text, required: true);
               if (phoneError != null) {
-                ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(phoneError)));
+                messenger.showSnackBar(SnackBar(content: Text(phoneError)));
                 return;
               }
               if (name.text.trim().isNotEmpty) {
-                AppStore.instance.addCustomer(Customer(
-                  id: 'C${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
-                  name: name.text.trim(),
-                  isCorporate: name.text.toLowerCase().contains('ltd') || name.text.toLowerCase().contains('depot'),
-                  phone: normalizeInternationalPhone(phone.text),
-                  email: '',
-                  address: '',
-                ));
+                try {
+                  await AppStore.instance.addCustomer(Customer(
+                    id: 'C${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
+                    name: name.text.trim(),
+                    isCorporate: name.text.toLowerCase().contains('ltd') || name.text.toLowerCase().contains('depot'),
+                    phone: normalizeInternationalPhone(phone.text),
+                    email: '',
+                    address: '',
+                  ));
+                } catch (e) {
+                  messenger.showSnackBar(SnackBar(content: Text('$e')));
+                  return;
+                }
               }
-              Navigator.pop(context);
+              nav.pop();
             },
             child: const Text('Save'),
           ),

@@ -1391,7 +1391,18 @@ class AppStore extends ChangeNotifier {
             email: customer.email.trim(),
             address: customer.address.trim(),
           );
-    if (matches.isEmpty) addCustomer(receiptCustomer);
+    if (matches.isEmpty) {
+      try {
+        await addCustomer(receiptCustomer);
+      } catch (_) {
+        // An ad-hoc receipt customer may lack an international phone; the
+        // cloud rejection must NOT abort the receipt. Keep it locally so the
+        // normal offline sync can retry it later.
+        customers.add(receiptCustomer);
+        await writeStore('customers', customers.map(customerToJson).toList());
+        notifyListeners();
+      }
+    }
 
     transactions.add(Transaction(
       id: 'TXN-REC-${serial.toString().padLeft(9, '0')}',
@@ -1898,32 +1909,36 @@ class AppStore extends ChangeNotifier {
     return true;
   }
 
-  void addCustomer(Customer c) {
-    customers.add(c);
-    notifyListeners();
-    unawaited(() async {
-      // server-first: create it online so every other device sees it on
-      // its next refresh; otherwise it stays local and uploads later
-      if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
-        _api!.accessToken = AuthStore.instance.accessToken;
-        final res = await _api!.post('/api/customers', {
-          'name': c.name, 'kind': c.isCorporate ? 'corporate' : 'individual',
-          'phone': c.phone, 'email': c.email, 'address': c.address,
-        });
-        if (res != null && res.ok && res.json is Map) {
-          final srv = ((res.json as Map)['customer'] as Map?) ?? const {};
-          final sid = '${srv['_id'] ?? ''}';
-          final idx = customers.indexOf(c);
-          if (sid.isNotEmpty && idx != -1) {
-            customers[idx] = Customer(id: sid, name: c.name, isCorporate: c.isCorporate,
-                phone: c.phone, email: c.email, address: c.address, creditBalance: c.creditBalance);
-            notifyListeners();
-          }
-        }
+  /// SERVER-FIRST, exactly like addProduct()/payInvoice(): the cloud record
+  /// must be created (or the API must be genuinely unreachable) before the
+  /// customer appears in the local list. A server refusal throws WITHOUT
+  /// mutating local state, so the caller can show the real error. Returns the
+  /// customer actually stored (its id is the server _id when available).
+  Future<Customer> addCustomer(Customer c) async {
+    var saved = c;
+    if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
+      _api!.accessToken = AuthStore.instance.accessToken;
+      final res = await _api!.post('/api/customers', {
+        'name': c.name, 'kind': c.isCorporate ? 'corporate' : 'individual',
+        'phone': c.phone, 'email': c.email, 'address': c.address,
+      });
+      if (res != null && !res.ok) {
+        throw Exception((res.json is Map ? (res.json as Map)['error'] : null)
+            ?? 'Customer was not saved. Check the name and phone number.');
       }
-      await writeStore('customers', customers.map(customerToJson).toList());
-      unawaited(flushSyncQueue());
-    }());
+      final srv = res != null && res.json is Map ? (res.json as Map)['customer'] : null;
+      final sid = srv is Map ? '${srv['_id'] ?? ''}' : '';
+      if (sid.isNotEmpty) {
+        saved = Customer(id: sid, name: c.name, isCorporate: c.isCorporate,
+            phone: c.phone, email: c.email, address: c.address,
+            creditBalance: c.creditBalance);
+      }
+    }
+    customers.add(saved);
+    await writeStore('customers', customers.map(customerToJson).toList());
+    unawaited(flushSyncQueue());
+    notifyListeners();
+    return saved;
   }
 
   void _postPayment({

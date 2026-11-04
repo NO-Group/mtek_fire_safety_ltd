@@ -2095,12 +2095,13 @@ Deno.serve(async (req: Request) => {
             filename: `mtek_${r.doc_type}_${r.serial}_offline.pdf`, issued_at: String(r.issued_at ?? now()),
           });
         }
-        // raise serial counters past anything the device already issued
-        const serials = (b.serials && typeof b.serials === 'object') ? b.serials as Record<string, unknown> : {};
-        for (const t of BOOK_TYPES) {
-          const v = Math.trunc(Number(serials[t]) || 0);
-          if (v > 0) await (await coll.serials()).updateOne({ _id: t } as Record<string, unknown>, { $max: { last_used: v } }, { upsert: true });
-        }
+        // Serials are SERVER-OWNED (owner directive: no offline/local issued
+        // document numbers). The legacy `serials` map that old clients still
+        // send is deliberately IGNORED: accepting it let any device raise the
+        // authoritative counter with $max, which could re-issue a number and
+        // produce duplicate receipts/invoices. Only nextSerial() (and the
+        // CEO-only reseed in /api/settings) may ever change a counter. The
+        // response below returns the real server counters via peekSerials().
         if (accepted.length) await audit('core', 'offline-sync', `${device}: ${accepted.length} records`, user);
         return json({ ok: true, accepted, skipped, remapped, serials: await peekSerials() });
       }

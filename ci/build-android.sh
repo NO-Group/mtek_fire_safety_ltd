@@ -19,6 +19,13 @@
 # ============================================================================
 set -euo pipefail
 
+# --- 0. Exhaustive app-contract gate -----------------------------------------
+# Enumerates all 50 API routes, every client /api path and response key, the
+# 20 collections, 5 SQL RPCs and grants, operators, versions, dart-defines
+# and CI gates. ANY drift fails the build before Flutter is even installed.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 "$REPO_ROOT/tools/contract_audit.py"
+
 # Gradle 9 needs JDK >= 17; runners ship several JDKs, pin 17 when present.
 if [ -n "${JAVA_HOME_17_X64:-}" ]; then
   export JAVA_HOME="${JAVA_HOME_17_X64}"

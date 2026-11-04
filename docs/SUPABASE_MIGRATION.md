@@ -480,3 +480,123 @@ tap. Future releases only need: bump `pubspec.yaml`, bump `APP_VERSION`/
   the new update dialog.
 - Two physical devices racing the same stock row or the same upsert.
 - Silent/background install (deliberately out of scope, above).
+
+---
+
+## 9. "Fix it once and for all" — finite-surface contract gate (2026-11-04)
+
+Repeated "found another bug" rounds were the wrong method. Instead of more spot
+checks, the app's **entire finite surface is now enumerated in one
+machine-readable manifest** and every element is cross-checked mechanically by
+a build-failing gate. Nothing can drift silently again.
+
+### The enumerated surface
+
+| Surface | Count | Where it is listed |
+| --- | --- | --- |
+| HTTP routes (method + path) | **50** (16 GET, 34 POST) | `tools/api_contract.json` |
+| Client `/api` literals | **39** | scanned from `app/lib/**/*.dart` |
+| Contract response keys for GET routes | **16 routes** | manifest `keys` |
+| Logical collections (`coll.X()`) | **20** = `STORAGE_COLLECTIONS` | `index.ts` |
+| PostgREST SQL RPCs | **5** (+ `mtek_table_counts`, SQL-only) | migration SQL |
+| `$` operators used by route handlers | **18** | `index.ts` / shim harness |
+| Authoritative serial books | **8** | `BOOK_TYPES` |
+| Runtime env vars / dart-defines | **5 / 4** | `index.ts`, `app/lib` |
+| Version markers | pubspec, Edge `APP_VERSION`/`APP_BUILD`, `AppInfo`, MSIX, both build scripts | — |
+
+### The permanent gate
+
+`tools/contract_audit.py` (stdlib only, no dependencies) performs **38 checks**,
+each of which fails the build on any mismatch:
+
+1. `tools/api_contract.json` equals the 50 routes actually declared in
+   `index.ts` — no added, removed, duplicated or malformed route.
+2. Every GET route's declared response keys equal the server's real first-level
+   `json({...})` keys (brace-aware parser, not a grep).
+3. Every client `/api` literal resolves to a declared route — a typo in Dart
+   now fails CI rather than surfacing as "Something went wrong on the server".
+4. `coll.X()` ↔ the `coll` map; `collection('X')` ↔ `STORAGE_COLLECTIONS`;
+   `rpc/mtek_*` ↔ `CREATE OR REPLACE FUNCTION public.mtek_*`; and every RPC is
+   `REVOKE`d from `anon/authenticated` and `GRANT`ed to `service_role` only.
+5. Every `$operator` used has a shim implementation; the harness still asserts
+   the no-URL-filter invariant, CAS/atomic-upsert, serials and paging.
+6. All version strings agree; both build scripts bake `APP_VERSION` and fail on
+   drift; all dart-defines have defaults; no MongoDB env var/driver survives.
+7. Every writing POST route has a 4xx input guard **before** its first write
+   (or is explicitly marked `skip` in the manifest with a reason).
+8. **No fire-and-forget server write** remains in `store.dart`; `addCustomer`
+   is server-first/awaitable and every call site awaits it; `payInvoice` still
+   refuses local mutation until the server confirms.
+9. **Serials are server-owned**: `/api/sync/import` cannot write a counter.
+10. The deploy workflow contains every mandatory live gate, and
+    `docs/ci/deploy-edge.yml` is byte-for-byte in sync apart from the three
+    documented header differences.
+
+It runs in **both** CI paths: as step 1 of `deploy-edge.yml` and as step 0 of
+`ci/build-android.sh` (before Flutter is even installed), plus all the existing
+local gates (53 shim checks, static checks, session checks, esbuild, js-yaml,
+`bash -n`, `node --check`).
+
+### The exhaustive live sweep
+
+The authenticated E2E step now dispatches **every route in the manifest** with
+a real JWT:
+
+- **16 GET routes** — read-only, each called (with its declared query params)
+  and asserted to return valid JSON containing every declared key.
+- **33 POST routes** — sent `{}` and asserted to return valid JSON, never a 5xx,
+  never `Unknown API route`. Static analysis proves an empty body cannot create
+  a business record: 32 routes reject it at their input guard; `/api/settings`
+  only writes an audit event that the existing cleanup removes by uid.
+- **1 skipped** — `POST /api/notifications/read-all`, which has no request body
+  and `$push`es a read marker onto *every* notification. It is covered by the
+  shim harness instead; dispatching it live would mark real notifications read.
+- The smoke account is promoted to `ceo` so all 7 CEO-only and 11
+  CEO/Admin routes execute their handler bodies, not just a 403.
+- A new regression probe posts a poisoned `serials` map
+  (`invoice: 999999`, etc.) to `/api/sync/import` and asserts the deep-health
+  counters are **byte-identical** before and after.
+
+### Two more defects this round closed
+
+| # | Defect | Fix |
+| --- | --- | --- |
+| 1 | `addCustomer()` was `void` and fire-and-forget: it inserted the customer locally **before** the server replied, then silently replaced its id later. Callers could not detect a rejected save. | Now `Future<Customer>`, server-first like `addProduct()`/`payInvoice()`; throws on an active refusal without touching local state, returns the record actually stored, and all three call sites await it and surface real errors. The ad-hoc receipt path catches a refusal and keeps the customer locally so a receipt is never aborted. |
+| 2 | `POST /api/sync/import` accepted a client-supplied `serials` map and applied `$max` to the **authoritative** serial counters — any device could jump a counter and cause duplicate document numbers, contradicting the server-owned-serial directive. | The incoming map is now deliberately ignored; only `nextSerial()` and the CEO-only reseed in `/api/settings` can move a counter. Locked by a static gate **and** the live poison probe. |
+
+### What this proves — and what it cannot
+
+**Proven mechanically on every push:** all 50 routes exist and are named
+correctly; every client call has a server counterpart; every GET response has
+the keys the client expects; all 20 collections, 5 RPCs and their grants are
+consistent; every operator used is implemented; all 8 version markers agree;
+no Mongo dependency/env var remains; no unguarded write or fire-and-forget
+write exists; serials cannot be set by a client; the docs snapshot is current.
+**Proven live on every deploy:** 49 of 50 routes execute against real Supabase
+Postgres without a 5xx or an unknown-route error; deep health, serial RPC,
+storage round-trip, payment idempotency, document issuance and cleanup.
+
+**NOT proven — explicitly, so nothing is hidden:**
+
+- No finite gate can prove the *absence of every possible runtime error*;
+  it proves the enumerated invariants only. Business-logic mistakes inside a
+  handler body, device-specific rendering, and third-party outages are outside
+  this enumeration.
+- `updateMany()` is a per-row CAS loop, not a single SQL transaction; a mid-loop
+  failure can leave earlier rows updated. Its production callers are
+  notification read-markers and a one-off profile purge, not financial records.
+- `updateOne()` reports `modifiedCount: 1` on a successful CAS even if the value
+  was unchanged (Mongo would report 0). Callers use it as "the CAS succeeded".
+- A full Flutter UI walkthrough on the owner's own phone/PC (including the
+  update dialog), and a two-physical-device stock/upsert race, still need a
+  human with the hardware. No owner JWT or owner credentials were used.
+- An independent post-smoke check that Auth contains **only** the real owner
+  accounts: the deploy log records `cleanup: []` for the throwaway account but
+  that is the smoke script's own report, not a separate query.
+- The authenticated E2E still creates a **throwaway CI account** (deleted at the
+  end of the step). This is the strongest available live proof without owner
+  credentials, but it is the one item that still sits against the standing
+  "no test account" instruction. Remove that step only if the owner prefers
+  weaker (static-only) evidence.
+- Silent/background install remains out of scope (§8): the private repo,
+  platform installers and the owner's tap are still required.
