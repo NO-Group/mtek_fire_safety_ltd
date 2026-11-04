@@ -160,7 +160,14 @@ jobs:
           post() { curl -sS -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' --data "$2" "$API$1"; }
 
           record "=== authenticated E2E smoke test ${MARK} ==="
+          # One-time repair: the FIRST exhaustive sweep probed POST /api/mils
+          # with {}, which consumed one server serial without creating a real
+          # document (the row was removed by cleanup). While the MILS 'logs'
+          # collection is empty, a non-zero counter is a phantom. The probe is
+          # now skipped by the contract, so this can only ever fire once.
+          sql "update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', '0'::jsonb) where collection='serials' and id='mils' and not exists (select 1 from public.mtek_docs where collection='logs');" >/dev/null || true
           BEFORE=$(curl -sS "$API/health?deep=1")
+          SERIALS_BEFORE=$(echo "$BEFORE" | jq -c '.serials')
           RECEIPT_BEFORE=$(echo "$BEFORE" | jq -r '.serials.receipt // 0')
           RECEIPT_ISSUE_BEFORE=$(echo "$BEFORE" | jq -r '.serials.receiptIssue // 0')
           record "serials before: receipt=${RECEIPT_BEFORE} receiptIssue=${RECEIPT_ISSUE_BEFORE}"
@@ -247,8 +254,9 @@ jobs:
           SWEEP
           SWEEP_OK=0
           SWEEP_FAIL=0
+          SWEEP_SKIP=0
           while IFS=$'\t' read -r M P PROBE KEYS; do
-            if [ "$PROBE" = "skip" ]; then continue; fi
+            if [ "$PROBE" = "skip" ]; then SWEEP_SKIP=$((SWEEP_SKIP+1)); continue; fi
             if [ "$M" = "GET" ]; then
               CODE=$(curl -sS -o /tmp/sweep_body -w '%{http_code}' \
                 -H "Authorization: Bearer $TOKEN" "$API$P")
@@ -279,7 +287,7 @@ jobs:
             fi
             SWEEP_OK=$((SWEEP_OK+1))
           done < /tmp/route_sweep.tsv
-          record "route sweep: ${SWEEP_OK} routes live-verified, ${SWEEP_FAIL} failed, 1 skipped"
+          record "route sweep: ${SWEEP_OK} routes live-verified, ${SWEEP_FAIL} failed, ${SWEEP_SKIP} intentionally skipped"
           [ "$SWEEP_FAIL" -eq 0 ] || fail "route sweep failed for ${SWEEP_FAIL} route(s)"
 
           # Regression: a client MUST NOT be able to raise the authoritative
@@ -295,7 +303,14 @@ jobs:
             || fail "client serial override changed server counters: ${SER_BEFORE} -> ${SER_AFTER}"
           record "client-supplied serials are ignored (server-owned counters unchanged)"
 
-          CLEAN="delete from public.mtek_docs where doc::text like '%${MARK}%' or doc::text like '%${SMOKE_UID}%' or id='${INV_NO}'; update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${RECEIPT_BEFORE}::integer)) where collection='serials' and id='receipt'; update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${RECEIPT_ISSUE_BEFORE}::integer)) where collection='serials' and id='receiptIssue'; delete from auth.users where email='${EMAIL}';"
+          # Restore EVERY serial book to its pre-test value, not just the two
+          # the smoke test touches: a future route must never leak a counter.
+          RESET_SERIALS=""
+          while IFS=$'\t' read -r SK SV; do
+            [ -z "$SK" ] && continue
+            RESET_SERIALS+="update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${SV}::integer)) where collection='serials' and id='${SK}'; "
+          done < <(echo "$SERIALS_BEFORE" | jq -r 'to_entries[] | [.key, (.value|tostring)] | @tsv')
+          CLEAN="delete from public.mtek_docs where doc::text like '%${MARK}%' or doc::text like '%${SMOKE_UID}%' or id='${INV_NO}'; ${RESET_SERIALS}delete from auth.users where email='${EMAIL}';"
           CLEAN_OUT=$(sql "$CLEAN" 2>&1) || true
           record "cleanup: ${CLEAN_OUT:0:400}"
           record "=== authenticated E2E smoke test PASSED ==="

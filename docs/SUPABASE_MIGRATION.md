@@ -506,7 +506,7 @@ a build-failing gate. Nothing can drift silently again.
 
 ### The permanent gate
 
-`tools/contract_audit.py` (stdlib only, no dependencies) performs **38 checks**,
+`tools/contract_audit.py` (stdlib only, no dependencies) performs **39 checks**,
 each of which fails the build on any mismatch:
 
 1. `tools/api_contract.json` equals the 50 routes actually declared in
@@ -539,18 +539,20 @@ local gates (53 shim checks, static checks, session checks, esbuild, js-yaml,
 
 ### The exhaustive live sweep
 
-The authenticated E2E step now dispatches **every route in the manifest** with
+The authenticated E2E step now dispatches **48 of the 50 manifest routes** with
 a real JWT:
 
 - **16 GET routes** — read-only, each called (with its declared query params)
   and asserted to return valid JSON containing every declared key.
-- **33 POST routes** — sent `{}` and asserted to return valid JSON, never a 5xx,
-  never `Unknown API route`. Static analysis proves an empty body cannot create
-  a business record: 32 routes reject it at their input guard; `/api/settings`
-  only writes an audit event that the existing cleanup removes by uid.
-- **1 skipped** — `POST /api/notifications/read-all`, which has no request body
-  and `$push`es a read marker onto *every* notification. It is covered by the
-  shim harness instead; dispatching it live would mark real notifications read.
+- **31 POST routes** — sent `{}` and asserted to return valid JSON, never a 5xx,
+  never `Unknown API route`. A permanent gate proves **every dispatched probe is
+  read-only**: a 4xx guard precedes *any* state-changing call, including the
+  `ins`/`audit`/`notify`/`nextSerial` helpers that wrap collection writes.
+- **3 skipped, each with a reason in the manifest** —
+  `POST /api/notifications/read-all` (would mark every real notification read),
+  `POST /api/settings` (unconditional audit event), and `POST /api/mils`
+  (would consume a real document serial and create phantom rows). All three are
+  covered by the shim harness and the static contract gate.
 - The smoke account is promoted to `ceo` so all 7 CEO-only and 11
   CEO/Admin routes execute their handler bodies, not just a 403.
 - A new regression probe posts a poisoned `serials` map
@@ -564,6 +566,28 @@ a real JWT:
 | 1 | `addCustomer()` was `void` and fire-and-forget: it inserted the customer locally **before** the server replied, then silently replaced its id later. Callers could not detect a rejected save. | Now `Future<Customer>`, server-first like `addProduct()`/`payInvoice()`; throws on an active refusal without touching local state, returns the record actually stored, and all three call sites await it and surface real errors. The ad-hoc receipt path catches a refusal and keeps the customer locally so a receipt is never aborted. |
 | 2 | `POST /api/sync/import` accepted a client-supplied `serials` map and applied `$max` to the **authoritative** serial counters — any device could jump a counter and cause duplicate document numbers, contradicting the server-owned-serial directive. | The incoming map is now deliberately ignored; only `nextSerial()` and the CEO-only reseed in `/api/settings` can move a counter. Locked by a static gate **and** the live poison probe. |
 
+### An honest correction from this round
+
+The **first** version of the exhaustive sweep did dispatch `POST /api/mils`
+with `{}`. That handler has no input guard: it called `nextSerial('mils')`,
+inserted a MILS job, wrote an audit event and a notification. Cleanup removed
+the rows (they carry the throwaway uid) but the server counter stayed at 1, and
+the live `/health?deep=1` showed `serials.mils: 1` instead of `0`. This was
+caught by checking the live health afterwards, not by assuming the green
+workflow meant "no side effects". Three changes followed:
+
+1. The gate now counts **every** state-changing call, including helper
+   wrappers, and fails if any `{}` probe could write. The three unsafe routes
+   are marked `skip` with reasons.
+2. The smoke step snapshots **all 8 serial books** at start and restores all
+   of them at cleanup (previously only `receipt`/`receiptIssue` were restored).
+3. A guarded one-time SQL repair resets the phantom `mils` counter to `0`
+   **only while the `logs` (MILS) collection is empty**, so it can never touch
+   real owner data. It can only ever fire once.
+
+That is exactly the point of the gate: the failure was found by a mechanical
+check, turned into a permanent invariant, and can no longer recur silently.
+
 ### What this proves — and what it cannot
 
 **Proven mechanically on every push:** all 50 routes exist and are named
@@ -572,7 +596,7 @@ the keys the client expects; all 20 collections, 5 RPCs and their grants are
 consistent; every operator used is implemented; all 8 version markers agree;
 no Mongo dependency/env var remains; no unguarded write or fire-and-forget
 write exists; serials cannot be set by a client; the docs snapshot is current.
-**Proven live on every deploy:** 49 of 50 routes execute against real Supabase
+**Proven live on every deploy:** 48 of 50 routes execute against real Supabase
 Postgres without a 5xx or an unknown-route error; deep health, serial RPC,
 storage round-trip, payment idempotency, document issuance and cleanup.
 

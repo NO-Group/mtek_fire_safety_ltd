@@ -79,9 +79,9 @@ check('every contract route is a real GET/POST /api path',
 check('every contract route has an auth, role and probe classification',
       all(r.get('auth') in ('public', 'jwt') and r.get('role') and r.get('probe') in ('get', 'empty', 'skip')
           for r in routes))
-check('probes cover all 16 GET routes and skip exactly the documented write',
+check('probes cover all 16 GET routes and skip exactly the 3 documented writers',
       sum(1 for r in routes if r['probe'] == 'get') == 16 and
-      sum(1 for r in routes if r['probe'] == 'skip') == 1 and
+      sum(1 for r in routes if r['probe'] == 'skip') == 3 and
       all(r.get('reason') for r in routes if r['probe'] == 'skip'))
 
 # ------------------------------------------------------- 2. server route set
@@ -127,6 +127,26 @@ bodies = {}
 for n, h in enumerate(hits):
     end = hits[n + 1].start() if n + 1 < len(hits) else len(idx)
     bodies[f'{h.group(1)} {h.group(2)}'] = idx[h.end():end]
+
+# A live probe with {} must be strictly read-only. Count EVERY state-changing
+# call, including helpers (ins/audit/notify/nextSerial) that wrap collection
+# writes - the first version of this gate only looked for coll.X() methods and
+# let POST /api/mils consume a real document serial.
+STATE_CALL = re.compile(
+    r'\.(?:insertOne|updateOne|updateMany|deleteOne|deleteMany|findOneAndUpdate)\s*\('
+    r'|(?<![\w.])(?:ins|audit|notify|nextSerial|pgPut|pgCasUpsert)\s*\(')
+GUARD_CALL = re.compile(r'(?:throw new HttpErr\(|return err\(|err\()4\d\d')
+unsafe_probes = []
+for r in routes:
+    if r['probe'] != 'empty':
+        continue
+    body = bodies.get(r['route'], '')
+    first_write = STATE_CALL.search(body)
+    first_guard = GUARD_CALL.search(body)
+    if first_write and not (first_guard and first_guard.start() < first_write.start()):
+        unsafe_probes.append(r['route'])
+check('every live {} POST probe is read-only (guard precedes ANY state change)',
+      not unsafe_probes, f'would write: {unsafe_probes}')
 
 bad_keys = [r['route'] for r in routes if r['probe'] == 'get'
             and set(r['keys']) != set(first_level_keys(bodies.get(r['route'], '')))]

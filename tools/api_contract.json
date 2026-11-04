@@ -96,7 +96,7 @@
       "role": "any",
       "keys": [],
       "probe": "empty",
-      "writes": false,
+      "writes": true,
       "guarded": true
     },
     {
@@ -140,7 +140,7 @@
       "role": "any",
       "keys": [],
       "probe": "empty",
-      "writes": false,
+      "writes": true,
       "guarded": true
     },
     {
@@ -269,9 +269,10 @@
       "auth": "jwt",
       "role": "ceo",
       "keys": [],
-      "probe": "empty",
+      "probe": "skip",
       "writes": true,
-      "guarded": true
+      "guarded": false,
+      "reason": "Writes an unconditional audit event even for an empty body. Skipped so the live sweep is strictly read-only; the CEO settings path is covered by the contract gate and the app build."
     },
     {
       "route": "GET /api/office-files",
@@ -358,7 +359,7 @@
       "role": "any",
       "keys": [],
       "probe": "empty",
-      "writes": false,
+      "writes": true,
       "guarded": true
     },
     {
@@ -415,9 +416,10 @@
       "auth": "jwt",
       "role": "ceo, admin",
       "keys": [],
-      "probe": "empty",
-      "writes": false,
-      "guarded": false
+      "probe": "skip",
+      "writes": true,
+      "guarded": false,
+      "reason": "No validation on an empty body: it calls nextSerial(mils), inserts a MILS job, audits and notifies. Skipping avoids consuming a real document serial and creating phantom rows. Covered by the shim harness."
     },
     {
       "route": "GET /api/audit",
@@ -458,7 +460,7 @@
       "probe": "skip",
       "writes": true,
       "guarded": false,
-      "reason": "No request body and mutates EVERY notification (updateMany with $push). Covered exhaustively by tools/pg_shim_test.mjs ($push + dotted $ne); dispatching it live would mark real notifications read."
+      "reason": "No request body and mutates EVERY notification (updateMany with $push). Covered exhaustively by tools/pg_shim_test.mjs; dispatching it live would mark real notifications read."
     },
     {
       "route": "POST /api/announcements",
@@ -466,7 +468,7 @@
       "role": "ceo, admin",
       "keys": [],
       "probe": "empty",
-      "writes": false,
+      "writes": true,
       "guarded": true
     },
     {

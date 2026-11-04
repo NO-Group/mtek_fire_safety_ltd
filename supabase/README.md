@@ -117,9 +117,9 @@ anonymously readable). Keep `APP_VERSION` in `index.ts` in sync with
 client, the SQL migration/RPC grants, the shim operators, all version markers
 and both CI workflows — 38 checks, any failure stops the build. It runs as step
 1 of `deploy-edge.yml` and step 0 of `ci/build-android.sh`. The deploy E2E also
-dispatches 49 of the 50 routes live with a real JWT (the one exception is
-`POST /api/notifications/read-all`, which would mark every real notification
-read). See `docs/SUPABASE_MIGRATION.md` §9 for the exact coverage and the
+dispatches 48 of the 50 routes live with a real JWT; the 3 skipped
+routes are the only ones that would write on an empty body, each with a
+reason recorded in the manifest. Every dispatched probe is proven read-only. See `docs/SUPABASE_MIGRATION.md` §9 for the exact coverage and the
 explicit list of what is still unproven. Adding a route, renaming a response
 key or bumping a version now requires updating the manifest — CI will tell you.
 
