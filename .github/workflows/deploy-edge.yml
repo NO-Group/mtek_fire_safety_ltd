@@ -20,7 +20,7 @@ name: Deploy Edge Function
 on:
   push:
     branches: [main, arena/**]
-    paths: ['supabase/functions/**', '.github/workflows/deploy-edge.yml']
+    paths: ['supabase/functions/**', 'supabase/migrations/**', '.github/workflows/deploy-edge.yml']
   workflow_dispatch:
 
 jobs:

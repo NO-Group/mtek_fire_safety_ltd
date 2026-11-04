@@ -127,7 +127,27 @@ SELECT json_build_object(
   'mtek_next_serial_ready',
     (select count(*) > 0 from pg_proc p
      join pg_namespace n on n.oid = p.pronamespace
-     where n.nspname = 'public' and p.proname = 'mtek_next_serial')
+     where n.nspname = 'public' and p.proname = 'mtek_next_serial'),
+  -- One-time inventory of this Supabase project. The deploy workflow writes
+  -- the full SQL response into the rolling ci release log, so the team can
+  -- see whether any business data already lives in Postgres (and in which
+  -- collection) without guessing or touching any external database.
+  'public_tables', (
+    select coalesce(
+      json_agg(json_build_object('t', c.relname, 'n', c.reltuples::bigint)
+               order by c.relname), '[]'::json)
+    from pg_class c
+    join pg_namespace n on n.oid = c.relnamespace
+    where n.nspname = 'public' and c.relkind = 'r'
+  ),
+  'mtek_docs_by_collection', (
+    select coalesce(
+      json_agg(json_build_object('c', d.collection, 'n', d.n)
+               order by d.collection), '[]'::json)
+    from (select collection, count(*)::bigint as n
+          from public.mtek_docs group by collection) d
+  ),
+  'auth_users', (select count(*) from auth.users)
 ) AS auth_trigger_repair
 FROM pg_trigger t
 WHERE t.tgrelid = 'auth.users'::regclass

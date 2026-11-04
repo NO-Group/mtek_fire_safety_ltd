@@ -394,7 +394,7 @@ class AuthStore extends ChangeNotifier {
         'role': j['user']['role'],
       },
     }, passwordHash: demoHash(password));
-    // pull the live dataset from MongoDB for this account
+    // pull the live dataset from Supabase Postgres for this account
     await AppStore.instance.reloadRemote();
     return null;
   }

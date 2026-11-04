@@ -22,8 +22,8 @@ abstract final class Env {
     defaultValue: 'https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api',
   );
 
-  /// OFFLINE-ONLY switch. `true` disconnects the MongoDB data API entirely
-  /// (used 2026-09-03 while Atlas auth was broken). `false` = normal
+  /// OFFLINE-ONLY switch. `true` disconnects the Supabase data API entirely
+  /// (used 2026-09-03 while the old Atlas backend was broken). `false` = normal
   /// offline-FIRST operation: the server is used when reachable, the local
   /// files otherwise, and every record made offline is uploaded through
   /// POST /api/sync/import the next time the API answers (see
@@ -32,7 +32,7 @@ abstract final class Env {
 
   static bool get backendConfigured => supabaseUrl.isNotEmpty && supabaseAnonKey.isNotEmpty;
 
-  /// Data-API (MongoDB sections) available? FALSE in offline mode so every
+  /// Data-API (Supabase Postgres sections) available? FALSE in offline mode so every
   /// store/auth call takes its existing local/offline branch.
   static bool get apiConfigured => !offlineDataMode && apiBase.isNotEmpty;
 

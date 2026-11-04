@@ -1,5 +1,5 @@
 /// Core domain models — M1 skeleton (in-memory). M2 replaces persistence
-/// with Drift (offline SQLite) and M3 adds Supabase/Mongo sync on top of
+/// with Drift (offline SQLite) and M3 adds Supabase sync on top of
 /// these same shapes (see /docs/SPEC.md §4).
 
 enum ProductCategory { fire, safety, security, solar, automation }

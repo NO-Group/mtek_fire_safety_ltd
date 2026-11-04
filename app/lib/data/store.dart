@@ -147,7 +147,7 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  /// LIVE load — one bootstrap call to the data API (MongoDB sections).
+  /// LIVE load — one bootstrap call to the data API (Supabase Postgres sections).
   /// Returns true when real data arrived; otherwise offline fallbacks kick in.
   Future<bool> _loadRemote() async {
     final api = _api;
@@ -1043,7 +1043,7 @@ class AppStore extends ChangeNotifier {
       writeStore('sync_state', {'device': _deviceId, 'known': _known.toList()});
 
   static final _objectId = RegExp(r'^[0-9a-f]{24}$');
-  // Mongo ObjectIds, or customers already uploaded under their offline key
+  // 24-hex server ids, or customers already uploaded under their offline key
   // (their server _id IS the key, so they come back as '<device>:c:<id>').
   static bool _isServerId(String id) => _objectId.hasMatch(id) || id.contains(':c:');
 
@@ -2246,7 +2246,7 @@ class IssuedDocument {
         'verify_hash': verifyHash, 'issued_at': issuedAt.toIso8601String(),
       };
   /// Accepts BOTH shapes: local JSON (type/signed_by/…) and the real
-  /// MongoDB archive rows served by /api/bootstrap (doc_type/signed_name/…).
+  /// Archive rows served by /api/bootstrap (doc_type/signed_name/…).
   static IssuedDocument fromJson(Map<String, dynamic> j) => IssuedDocument(
         type: '${j['type'] ?? j['doc_type'] ?? 'doc'}',
         serial: _asInt(j['serial']),
