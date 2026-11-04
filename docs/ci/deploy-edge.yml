@@ -130,6 +130,11 @@ jobs:
           echo "$BODY" | grep -q '"serial_rpc":"ok"' || { echo "::error::server serial allocator is not working — last body: ${BODY:0:120}"; exit 1; }
           # Exercise insert/read/update/filter/delete against real Postgres.
           echo "$BODY" | grep -q '"storage_roundtrip":"ok"' || { echo "::error::Postgres CRUD round-trip failed — last body: ${BODY:0:160}"; exit 1; }
+          # The public app-version marker drives the in-app updater. It must
+          # match app/pubspec.yaml or installed builds would be told about the
+          # wrong release (the repo is private, so /health carries it).
+          WANT_APP="$(sed -n 's/^version:[[:space:]]*//p' app/pubspec.yaml | tr -d '\r' | head -1)"
+          echo "$BODY" | grep -qF "\"app_version\":\"$WANT_APP\"" || { echo "::error::live app_version is not $WANT_APP — last body: ${BODY:0:200}"; exit 1; }
         env:
           SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
       # The owner's original symptom was "Document NOT issued". Health checks
@@ -158,7 +163,8 @@ jobs:
           record "=== authenticated E2E smoke test ${MARK} ==="
           BEFORE=$(curl -sS "$API/health?deep=1")
           RECEIPT_BEFORE=$(echo "$BEFORE" | jq -r '.serials.receipt // 0')
-          record "receipt serial before: ${RECEIPT_BEFORE}"
+          RECEIPT_ISSUE_BEFORE=$(echo "$BEFORE" | jq -r '.serials.receiptIssue // 0')
+          record "serials before: receipt=${RECEIPT_BEFORE} receiptIssue=${RECEIPT_ISSUE_BEFORE}"
 
           SIGNUP=$(curl -sS -X POST "$API/api/auth/signup" -H 'Content-Type: application/json' \
             --data "$(jq -nc --arg e "$EMAIL" --arg p "$PHOTO" \
@@ -190,6 +196,23 @@ jobs:
             || fail "product not readable back: ${PRODS:0:400}"
           record "POST /api/products/upsert + GET /api/products OK"
 
+          # Idempotent invoice payment: ApiClient replays a POST once after a
+          # 401/token refresh, so a replay must NOT charge the invoice twice.
+          INV_NO="CI-SMOKE-INV-${GITHUB_RUN_ID}"
+          sql "insert into public.mtek_docs(collection,id,doc) values ('invoices','${INV_NO}', jsonb_build_object('_id','${INV_NO}','no','${INV_NO}','total',1000,'amount_paid',0,'customer_name','CI Smoke','status','unpaid')) on conflict do nothing;" >/dev/null \
+            || fail "could not seed the test invoice"
+          PAY_BODY="{\"no\":\"${INV_NO}\",\"amount\":400,\"method\":\"transfer\",\"issue_key\":\"${MARK}-pay\"}"
+          PAY1=$(post /api/invoices/pay "$PAY_BODY")
+          echo "$PAY1" | jq -e '.ok == true and (.receipt_no | length > 0)' >/dev/null \
+            || fail "invoice payment failed: ${PAY1:0:400}"
+          PAY2=$(post /api/invoices/pay "$PAY_BODY")
+          echo "$PAY2" | jq -e '.ok == true and .duplicate == true' >/dev/null \
+            || fail "invoice payment replay was not idempotent: ${PAY2:0:400}"
+          BOOT3=$(get /api/bootstrap)
+          echo "$BOOT3" | jq -e --arg inv "$INV_NO" 'any(.invoices[]; .no == $inv and (.amount_paid | tonumber) == 400)' >/dev/null \
+            || fail "invoice balance wrong after replay: ${BOOT3:0:400}"
+          record "POST /api/invoices/pay is idempotent (one 400 payment, not 800)"
+
           ISSUE=$(post /api/docs/issue "$(jq -nc --arg m "$MARK" '{type:"receipt",customer:$m,contact:"+2348000000001",total:1,hash:"ci-smoke",issue_key:$m}')")
           echo "$ISSUE" | jq -e '.serial > 0 and .doc.serial == .serial and .doc.doc_type == "receipt"' >/dev/null \
             || fail "DOCUMENT ISSUE FAILED: ${ISSUE:0:500}"
@@ -210,7 +233,7 @@ jobs:
           echo "$NOTIF" | jq -e 'has("notifications")' >/dev/null || fail "notifications failed: ${NOTIF:0:300}"
           record "history / changes / notifications OK"
 
-          CLEAN="delete from public.mtek_docs where doc::text like '%${MARK}%' or doc::text like '%${SMOKE_UID}%'; update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${RECEIPT_BEFORE}::integer)) where collection='serials' and id='receipt'; delete from auth.users where email='${EMAIL}';"
+          CLEAN="delete from public.mtek_docs where doc::text like '%${MARK}%' or doc::text like '%${SMOKE_UID}%' or id='${INV_NO}'; update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${RECEIPT_BEFORE}::integer)) where collection='serials' and id='receipt'; update public.mtek_docs set doc = jsonb_set(doc, '{last_used}', to_jsonb(${RECEIPT_ISSUE_BEFORE}::integer)) where collection='serials' and id='receiptIssue'; delete from auth.users where email='${EMAIL}';"
           CLEAN_OUT=$(sql "$CLEAN" 2>&1) || true
           record "cleanup: ${CLEAN_OUT:0:400}"
           record "=== authenticated E2E smoke test PASSED ==="

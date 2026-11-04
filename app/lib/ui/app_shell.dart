@@ -1,8 +1,12 @@
 import 'dart:async';
 
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
+import 'package:url_launcher/url_launcher.dart';
 
+import '../core/app_info.dart';
 import '../core/theme.dart';
+import '../core/update_service.dart';
 import '../core/widget_bridge.dart';
 import '../data/auth_store.dart';
 import '../data/store.dart';
@@ -169,6 +173,12 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     // Jump to a screen requested by a home-widget tap / launcher shortcut.
     WidgetBridge.requestedScreen.addListener(_applyRequestedScreen);
     _applyRequestedScreen();
+    // One-shot, non-blocking update check after the first frame. Never gates
+    // boot, never touches the session, never signs anyone out. The GitHub
+    // repo is private, so the public /health endpoint carries the marker.
+    WidgetsBinding.instance.addPostFrameCallback((_) {
+      if (mounted) unawaited(_checkForAppUpdate());
+    });
   }
 
   @override
@@ -179,6 +189,41 @@ class _AppShellState extends State<AppShell> with WidgetsBindingObserver {
     _dataTimer?.cancel();
     _sessionTimer?.cancel();
     super.dispose();
+  }
+
+  /// Show the update prompt at most once per app run; the manual check in
+  /// Settings is always available.
+  static bool _updatePromptShown = false;
+
+  Future<void> _checkForAppUpdate() async {
+    if (_updatePromptShown) return;
+    _updatePromptShown = true;
+    final info = await AppUpdateService().checkLatest();
+    if (info == null || !info.isNewerThan(AppInfo.buildNumber) || !mounted) return;
+    final url = info.urlFor(windows: defaultTargetPlatform == TargetPlatform.windows);
+    if (url.isEmpty) return;
+    final download = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Update available'),
+        content: Text('MFSL Office ${info.version} is available. You are on '
+            'v${AppInfo.version}.\n\nDownload the new installer from the '
+            'company release page and install it over this version.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Download'),
+          ),
+        ],
+      ),
+    );
+    if (download == true && mounted) {
+      await launchUrl(Uri.parse(url), mode: LaunchMode.externalApplication);
+    }
   }
 
   @override

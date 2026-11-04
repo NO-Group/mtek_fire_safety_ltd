@@ -44,6 +44,21 @@ const CEO_UID = Deno.env.get('MTEK_CEO_UID') ?? '';
 // the outside (bump whenever index.ts changes).
 const BUNDLE_VERSION = '2026-09-19-office-suite1';
 const STORAGE = 'supabase-postgres';
+
+// App release marker. The repo is PRIVATE, so devices cannot query the GitHub
+// Releases API without a token. /health (public, no JWT) carries this instead,
+// letting installed APK/MSIX builds check whether a newer one exists.
+// MUST equal `version:` in app/pubspec.yaml — ci/build-android.sh fails the
+// build when they drift, and the deploy gate asserts it on the live response.
+const APP_VERSION = '0.4.0+7';
+const APP_BUILD = 7;
+const APP_INFO = {
+  app_version: APP_VERSION,
+  app_build: APP_BUILD,
+  app_release_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/tag/ci',
+  app_apk_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/download/ci/MFSL.Inventory.apk',
+  app_windows_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/download/ci/MFSL.Inventory.Setup.msix',
+};
 // True when this GoTrue user is the locked CEO identity (by UID or email).
 const isCeoUser = (id: unknown, email: unknown) =>
   String(id ?? '') === CEO_UID || String(email ?? '').toLowerCase() === CEO_EMAIL;
@@ -225,6 +240,27 @@ async function pgCas(collection: string, id: string,
     const msg = e instanceof Error ? e.message : String(e);
     if (!/mtek_cas_update|could not find the function|does not exist|PGRST202|\b404\b/i.test(msg)) throw e;
     console.error('mtek_cas_update not installed, using non-atomic write:', msg);
+    await pgPut(collection, id, next);
+    return true;
+  }
+}
+
+async function pgCasUpsert(collection: string, id: string,
+                           expected: AnyDoc | null, next: AnyDoc): Promise<boolean> {
+  // Atomic insert-or-update. `expected` is null when we read no row, so the
+  // ON CONFLICT branch only fires if another writer created it first — in
+  // that case the WHERE fails, no row is returned, and the caller re-reads
+  // and retries through the normal CAS path. Closes the last-writer-wins gap
+  // that $setOnInsert / $max / nextSerial()'s fallback used to have.
+  try {
+    const r = await pgRequest('POST', 'rpc/mtek_cas_upsert',
+      { p_collection: collection, p_id: id, p_expected: expected, p_next: next });
+    const v = Array.isArray(r) ? r[0] : r;
+    return !(v === null || v === undefined || v === false);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/mtek_cas_upsert|could not find the function|does not exist|PGRST202|\b404\b/i.test(msg)) throw e;
+    console.error('mtek_cas_upsert not installed, using non-atomic upsert:', msg);
     await pgPut(collection, id, next);
     return true;
   }
@@ -484,8 +520,12 @@ class PgCollection {
         const doc: AnyDoc = { _id: id };
         applyUpdate(doc, update, true);
         doc._id = id;
-        await pgPut(this.name, id, doc);
-        return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: id };
+        if (await pgCasUpsert(this.name, id, null, doc)) {
+          return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: id };
+        }
+        // Someone inserted first. Re-read; the next pass treats it as an
+        // existing row and applies the update through the CAS path.
+        continue;
       }
       if (await this.casWrite(existing, update)) {
         return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
@@ -523,8 +563,10 @@ class PgCollection {
         const doc: AnyDoc = { _id: id };
         applyUpdate(doc, update, true);
         doc._id = id;
-        await pgPut(this.name, id, doc);
-        return options.returnDocument === 'before' ? null : doc;
+        if (await pgCasUpsert(this.name, id, null, doc)) {
+          return options.returnDocument === 'before' ? null : doc;
+        }
+        continue;
       }
       const next = await this.casWrite(existing, update);
       if (next) return options.returnDocument === 'before' ? existing : next;
@@ -805,6 +847,16 @@ async function probeStorageRoundTrip(): Promise<string> {
     const del = await c.deleteOne({ _id: id });
     if (del.deletedCount !== 1 || await c.findOne({ _id: id })) return 'delete failed';
 
+    // Prove the atomic upsert RPC (used by $setOnInsert, $max and the
+    // nextSerial() fallback) works on real Postgres — not just the mock.
+    const upId = '__upsert_probe__';
+    const up = await c.updateOne({ _id: upId },
+      { $setOnInsert: { v: 1, label: 'upsert' } }, { upsert: true });
+    if (up.upsertedCount !== 1) return 'atomic upsert failed';
+    const upDoc = await c.findOne({ _id: upId });
+    if (Number(upDoc?.v) !== 1) return 'atomic upsert readback failed';
+    await c.deleteOne({ _id: upId });
+
     // Prove real PostgREST pagination (count=exact / limit / offset /
     // Content-Range), not just the mocked shim. Five rows with pageSize=2
     // forces three GETs and catches the 1000-row cap silently truncating.
@@ -820,6 +872,7 @@ async function probeStorageRoundTrip(): Promise<string> {
     return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 140)}`;
   } finally {
     try { await c.deleteOne({ _id: id }); } catch { /* best-effort cleanup */ }
+    try { await c.deleteOne({ _id: '__upsert_probe__' }); } catch { /* best-effort */ }
     try { await c.deleteMany({ label: 'page' }); } catch { /* best-effort */ }
   }
 }
@@ -860,17 +913,17 @@ Deno.serve(async (req: Request) => {
           const payload = { products, customers, txns,
             receipts: receipts.map(({ customer_signature: _s, ...r }) => r), invoices, docs,
             sales: sales.map(({ customer_signature: _s, ...r }) => r), mils, adjustments };
-          return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
+          return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO,
             serial_rpc: await probeSerialRpc(),
             storage_roundtrip: await probeStorageRoundTrip(),
             bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
         }
-        return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE,
+        return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO,
           collections: STORAGE_COLLECTIONS, serials: await peekSerials(),
           serial_rpc: await probeSerialRpc(),
           storage_roundtrip: await probeStorageRoundTrip() });
       }
-      return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, collections: STORAGE_COLLECTIONS });
+      return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO, collections: STORAGE_COLLECTIONS });
     }
 
     // ---- public auth: email + password sign-in (Supabase GoTrue proxy) ----
@@ -1510,6 +1563,20 @@ Deno.serve(async (req: Request) => {
 
       case 'POST /api/invoices/pay': {
         const b = await req.json();
+        // Idempotency: ApiClient replays a POST once after a 401/token
+        // refresh. Without a key that charged the invoice twice. The key is
+        // deterministic on the client (invoice + balance + amount) so a
+        // retried payment returns the SAME receipt instead of a second one.
+        const issueKey = String(b.issue_key ?? '').slice(0, 180);
+        if (issueKey) {
+          const prior = await (await coll.payments()).findOne({
+            issue_key: issueKey, invoice_no: String(b.no ?? ''),
+          });
+          if (prior) {
+            return json({ ok: true, receipt_no: prior.receipt_no,
+              status: prior.status ?? 'partial', duplicate: true });
+          }
+        }
         const invoices = await coll.invoices();
         const inv = await invoices.findOne({ no: String(b.no ?? '') }) as Record<string, unknown> | null;
         if (!inv) throw new HttpErr(404, 'Invoice not found');
@@ -1526,7 +1593,10 @@ Deno.serve(async (req: Request) => {
         const txnOut = await ins(coll.txns(), { txn_type: 'invoicePayment', method, amount: pay, reference: String(inv.no), txn_date: t, created_by: user.uid });
         const recNo = 'MTK-REC-' + pad9(await nextSerial('receiptIssue'));
         await (await coll.receipts()).insertOne({ no: recNo, amount: pay, method, source: 'invoice', invoice_no: inv.no, customer_id: inv.customer_id ?? null, customer_name: inv.customer_name ?? '—', customer_contact: String(b.customer_contact ?? ''), issued_by: user.uid, issued_name: user.name, txn_id: String(txnOut.insertedId), created_at: t });
-        await (await coll.payments()).insertOne({ invoice_no: inv.no, amount: pay, method, receipt_no: recNo, created_by: user.uid, created_at: t });
+        await (await coll.payments()).insertOne({ invoice_no: inv.no, amount: pay, method,
+          receipt_no: recNo, issue_key: issueKey || null,
+          status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial',
+          created_by: user.uid, created_at: t });
         await audit('billing', 'invoice-payment', `${inv.no} ${pay}`, user);
         await notify('transaction', 'Invoice payment received', `${user.name} recorded a ${fmtN(pay)} payment against ${inv.no}`, String(inv.no), user);
         return json({ ok: true, receipt_no: recNo, status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial' });

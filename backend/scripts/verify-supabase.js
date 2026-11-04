@@ -16,26 +16,30 @@ const BASE = (process.env.SUPABASE_URL || 'https://kshuadjcflwlidupnqly.supabase
   .replace(/\/+$/, '');
 const API = `${BASE}/functions/v1/data-api`;
 
+const hasAppVersion = (b) => b && typeof b.app_version === 'string' &&
+  b.app_version.length > 0 && Number.isInteger(b.app_build) && b.app_build > 0;
+
 const checks = [
   {
     name: 'shallow health / bundle',
     path: '/health',
-    ok: (b) => b && b.ok === true && b.storage === 'supabase-postgres',
-    why: 'ok:true and storage:supabase-postgres (NOT the retired MongoDB build)',
+    ok: (b) => b && b.ok === true && b.storage === 'supabase-postgres' && hasAppVersion(b),
+    why: 'ok:true, storage:supabase-postgres and the published app version marker',
   },
   {
     name: 'serial books + allocator',
     path: '/health?deep=1',
     ok: (b) => b && b.ok === true && b.serial_rpc === 'ok' &&
       b.storage_roundtrip === 'ok' &&
-      b.serials && typeof b.serials === 'object' && Object.keys(b.serials).length > 0,
+      b.serials && typeof b.serials === 'object' && Object.keys(b.serials).length > 0 &&
+      hasAppVersion(b),
     why: 'deep DB read, server serials and a real Postgres CRUD round-trip',
   },
   {
     name: 'full bootstrap reads',
     path: '/health?deep=1&full=1',
     ok: (b) => b && b.ok === true && Number.isFinite(b.bootstrap_bytes) &&
-      b.storage_roundtrip === 'ok',
+      b.storage_roundtrip === 'ok' && hasAppVersion(b),
     why: 'all nine bootstrap collections readable from Supabase Postgres',
   },
   {

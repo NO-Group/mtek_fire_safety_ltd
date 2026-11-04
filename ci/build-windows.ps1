@@ -33,8 +33,28 @@ flutter --version
 # --- 2. Build -----------------------------------------------------------------
 $repoRoot = Split-Path $PSScriptRoot -Parent
 Set-Location (Join-Path $repoRoot "app")
+# Read the SAME version as Android from pubspec.yaml and bake it into
+# APP_VERSION. Previously Windows got no --dart-define at all, so the About
+# screen and the update checker saw the stale 0.1.0+1 fallback.
+$pubspecText = Get-Content "pubspec.yaml" -Raw
+$versionMatch = [regex]::Match($pubspecText, '(?m)^version:\s*([0-9]+\.[0-9]+\.[0-9]+\+([0-9]+))\s*$')
+if (-not $versionMatch.Success) { throw "Cannot read version from app/pubspec.yaml" }
+$appVersion = $versionMatch.Groups[1].Value
+$buildName = $appVersion -replace '\+.*$', ''
+$buildNumber = $versionMatch.Groups[2].Value
+$edgeText = Get-Content (Join-Path $repoRoot "supabase\functions\data-api\index.ts") -Raw
+$edgeMatch = [regex]::Match($edgeText, "const APP_VERSION = '([^']+)'")
+if (-not $edgeMatch.Success -or $edgeMatch.Groups[1].Value -ne $appVersion) {
+  throw "App version drift: pubspec.yaml=$appVersion but data-api APP_VERSION=$($edgeMatch.Groups[1].Value)"
+}
+Write-Host "App version $appVersion"
 flutter pub get
-flutter build windows --release
+# Build each switch as a single pre-expanded argument so PowerShell never
+# splits --dart-define=KEY=VALUE at the equals signs.
+$buildNameArg = "--build-name=$buildName"
+$buildNumberArg = "--build-number=$buildNumber"
+$dartDefineArg = "--dart-define=APP_VERSION=$appVersion"
+flutter build windows --release $buildNameArg $buildNumberArg $dartDefineArg
 
 $OUT = "build\windows\x64\runner\Release"
 Copy-Item "$OUT\mtek_inventory.exe" "$OUT\MFSL Office.exe"

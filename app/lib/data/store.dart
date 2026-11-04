@@ -1741,16 +1741,36 @@ class AppStore extends ChangeNotifier {
 
   Future<void> payInvoice(Invoice invoice, int amount, {required String signedBy}) async {
     final idx = invoices.indexOf(invoice);
-    final now = DateTime.now();
-    String? serverReceiptNo;
-    if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
-      final res = await _api!.post('/api/invoices/pay', {
-        'no': invoice.number, 'amount': amount, 'method': 'transfer',
-      });
-      if (res != null && res.ok && res.json is Map) {
-        serverReceiptNo = '${(res.json as Map)['receipt_no'] ?? ''}';
-      }
+    if (idx < 0) throw Exception('Invoice no longer exists — payment was not recorded.');
+    if (!Env.apiConfigured || _api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection and sign-in are required. Payment was not recorded.');
     }
+    // SERVER-AUTHORITATIVE, exactly like recordSale(). Previously a failed or
+    // unreachable /api/invoices/pay still marked the invoice paid locally,
+    // issued a locally numbered receipt and persisted both — so the device
+    // said "paid" while Supabase said "unpaid". Never mutate local state
+    // unless the server confirms it applied the payment.
+    // A deterministic issue_key makes a retry (e.g. the 401/refresh replay in
+    // ApiClient) idempotent instead of charging the invoice twice.
+    final issueKey = 'PAY-${invoice.number}-${invoice.amountPaid}-$amount';
+    final res = await _api!.post('/api/invoices/pay', {
+      'no': invoice.number, 'amount': amount, 'method': 'transfer',
+      'issue_key': issueKey,
+    });
+    if (res == null) {
+      throw Exception('Cloud server is unreachable. Payment was not recorded; please retry.');
+    }
+    if (!res.ok || res.json is! Map) {
+      throw Exception((res.json is Map ? (res.json as Map)['error'] : null)
+          ?? 'Payment rejected by server — nothing was changed.');
+    }
+    final body = res.json as Map;
+    final rawReceipt = body['receipt_no'];
+    final serverReceiptNo = rawReceipt == null ? '' : '$rawReceipt';
+    if (serverReceiptNo.isEmpty) {
+      throw Exception('Server did not return a receipt number — refresh before retrying.');
+    }
+    final now = DateTime.now();
     invoices[idx] = Invoice(
       number: invoice.number,
       issued: invoice.issued,
@@ -1761,20 +1781,11 @@ class AppStore extends ChangeNotifier {
     );
     _postPayment(date: now, amount: amount, method: PaymentMethod.transfer, forDoc: invoice.number,
         customer: invoice.customer, signedBy: signedBy, receiptNo: serverReceiptNo);
-    final serverApplied = serverReceiptNo != null && serverReceiptNo.isNotEmpty;
     await writeStore('invoices', invoices.map(invoiceToJson).toList());
     await writeStore('transactions', transactions.map(txnToJson).toList());
     await writeStore('receipts', receipts.map(receiptToJson).toList());
-    if (serverApplied) {
-      if (transactions.isNotEmpty) await _markKnown('transactions', [txnToJson(transactions.last)]);
-      if (receipts.isNotEmpty) await _markKnown('receipts', [receiptToJson(receipts.last)]);
-    } else {
-      // re-send the invoice so the server picks up the new amount_paid
-      await _loadSyncState();
-      final k = _keyFor('invoices', invoiceToJson(invoices[idx]));
-      if (k != null) _known.remove(k);
-      unawaited(flushSyncQueue());
-    }
+    if (transactions.isNotEmpty) await _markKnown('transactions', [txnToJson(transactions.last)]);
+    if (receipts.isNotEmpty) await _markKnown('receipts', [receiptToJson(receipts.last)]);
     notifyListeners();
     pushHomeWidgetStats();
   }

@@ -49,6 +49,7 @@ const canon = (v) => JSON.stringify(v);
 let raceOnce = false;
 // Invariant: no user-supplied id may ever appear in a PostgREST URL filter.
 let unsafeFilterCount = 0;
+let upsertRaceOnce = false;
 
 globalThis.fetch = async (url, opts = {}) => {
   const u = new URL(url);
@@ -73,6 +74,22 @@ globalThis.fetch = async (url, opts = {}) => {
     const b = JSON.parse(opts.body);
     store.delete(key(b.p_collection, b.p_id));
     return new Response('', { status: 200 });
+  }
+  if (u.pathname.endsWith('/rpc/mtek_cas_upsert')) {
+    const b = JSON.parse(opts.body);
+    const k = key(b.p_collection, b.p_id);
+    if (upsertRaceOnce) {
+      // Another writer created the row between our read and our insert.
+      upsertRaceOnce = false;
+      store.set(k, { _id: b.p_id, from: 'other', v: 1 });
+      return new Response('null', { status: 200 });
+    }
+    const cur = store.get(k);
+    if (cur && canon(cur) !== canon(b.p_expected)) {
+      return new Response('null', { status: 200 });
+    }
+    store.set(k, b.p_next);
+    return new Response(JSON.stringify(b.p_next), { status: 200 });
   }
   if (u.pathname.endsWith('/rpc/mtek_cas_update')) {
     const b = JSON.parse(opts.body);
@@ -250,6 +267,17 @@ const ok = (label, v) => check(label, () => assert.ok(v));
   await serialCol.updateOne({ _id: 'receiptIssue' }, { $max: { last_used: 4 } }, { upsert: true });
   ok('$max upsert raises counters but never lowers them',
     (await serialCol.findOne({ _id: 'receiptIssue' })).last_used === 12);
+  const made = await settings.updateOne({ _id: 'atomic-upsert' },
+    { $setOnInsert: { vat_enabled: true } }, { upsert: true });
+  ok('atomic upsert creates a row with $setOnInsert',
+    made.upsertedCount === 1 &&
+    (await settings.findOne({ _id: 'atomic-upsert' }))?.vat_enabled === true);
+  upsertRaceOnce = true;
+  const raced = await settings.updateOne({ _id: 'raced-upsert' },
+    { $setOnInsert: { vat_rate: 0.075 } }, { upsert: true });
+  const racedDoc = await settings.findOne({ _id: 'raced-upsert' });
+  ok('lost upsert race re-reads instead of overwriting the winner',
+    racedDoc?.from === 'other' && racedDoc?.v === 1 && raced.upsertedCount === 0);
   const peek = {};
   for (const r of await serialCol.find({}).toArray()) if (r._id !== 'seeded') peek[String(r._id)] = Number(r.last_used ?? 0);
   ok('peekSerials-style read', peek.receiptIssue === 12);

@@ -108,6 +108,36 @@ revoke all on function public.mtek_cas_update(text, text, jsonb, jsonb)
 grant execute on function public.mtek_cas_update(text, text, jsonb, jsonb)
   to service_role;
 
+-- Atomic upsert: INSERT ... ON CONFLICT DO UPDATE ... WHERE doc = expected.
+-- `p_expected` is NULL when the caller saw no row; the conflict branch then
+-- deliberately does nothing and returns NULL, so the caller re-reads and
+-- retries. This makes $setOnInsert / $max / nextSerial()'s fallback safe
+-- under concurrency instead of last-writer-wins.
+create or replace function public.mtek_cas_upsert(
+  p_collection text, p_id text, p_expected jsonb, p_next jsonb
+)
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v jsonb;
+begin
+  insert into public.mtek_docs as d (collection, id, doc, written_at)
+  values (p_collection, p_id, p_next, now())
+  on conflict (collection, id) do update
+     set doc = excluded.doc, written_at = now()
+   where d.doc = p_expected
+  returning doc into v;
+  return v;
+end;
+$$;
+revoke all on function public.mtek_cas_upsert(text, text, jsonb, jsonb)
+  from public, anon, authenticated;
+grant execute on function public.mtek_cas_upsert(text, text, jsonb, jsonb)
+  to service_role;
+
 -- Point reads/deletes go through these two functions so no user-supplied id
 -- is ever interpolated into a PostgREST `eq.` URL filter. Quoted filter values
 -- were tried and failed against real PostgREST (the live health probe caught
@@ -233,7 +263,8 @@ SELECT json_build_object(
     (to_regprocedure('public.mtek_next_serial(text)') is not null and
      to_regprocedure('public.mtek_cas_update(text,text,jsonb,jsonb)') is not null and
      to_regprocedure('public.mtek_doc_get(text,text)') is not null and
-     to_regprocedure('public.mtek_doc_delete(text,text)') is not null),
+     to_regprocedure('public.mtek_doc_delete(text,text)') is not null and
+     to_regprocedure('public.mtek_cas_upsert(text,text,jsonb,jsonb)') is not null),
   'mtek_rpc_list',
     (select coalesce(json_agg(p.proname || '(' ||
                pg_get_function_identity_arguments(p.oid) || ')' order by 1), '[]'::json)
