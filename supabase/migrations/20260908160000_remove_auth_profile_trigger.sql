@@ -78,6 +78,35 @@ $$;
 revoke all on function public.mtek_next_serial(text) from public, anon, authenticated;
 grant execute on function public.mtek_next_serial(text) to service_role;
 
+-- Exact row counts for every public table. pg_class.reltuples is -1 until a
+-- table has been ANALYZEd, so it cannot answer "does Supabase already hold
+-- business data?". This read-only helper gives the deploy log real numbers.
+create or replace function public.mtek_table_counts()
+returns jsonb
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  r record;
+  n bigint;
+  result jsonb := '[]'::jsonb;
+begin
+  for r in
+    select c.relname as t
+    from pg_class c
+    join pg_namespace ns on ns.oid = c.relnamespace
+    where ns.nspname = 'public' and c.relkind = 'r'
+    order by 1
+  loop
+    execute format('select count(*) from public.%I', r.t) into n;
+    result := result || jsonb_build_object('t', r.t, 'n', n);
+  end loop;
+  return result;
+end;
+$$;
+revoke all on function public.mtek_table_counts() from public, anon, authenticated;
+
 -- Ask PostgREST to pick up the new table / RPC immediately. Supabase also
 -- installs a DDL-watch event trigger, so this is belt-and-braces.
 notify pgrst, 'reload schema';
@@ -132,14 +161,7 @@ SELECT json_build_object(
   -- the full SQL response into the rolling ci release log, so the team can
   -- see whether any business data already lives in Postgres (and in which
   -- collection) without guessing or touching any external database.
-  'public_tables', (
-    select coalesce(
-      json_agg(json_build_object('t', c.relname, 'n', c.reltuples::bigint)
-               order by c.relname), '[]'::json)
-    from pg_class c
-    join pg_namespace n on n.oid = c.relnamespace
-    where n.nspname = 'public' and c.relkind = 'r'
-  ),
+  'table_counts', public.mtek_table_counts(),
   'mtek_docs_by_collection', (
     select coalesce(
       json_agg(json_build_object('c', d.collection, 'n', d.n)
