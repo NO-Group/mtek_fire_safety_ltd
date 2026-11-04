@@ -25,7 +25,7 @@ codebase automatically updates everything.
 /app/             Flutter app — all 9 screens, one codebase
 /backend/
   supabase/       SQL schema, RLS policies, auth config, storage buckets, edge functions
-  api/            Node service for MongoDB (MILS)
+  functions/      Deno Edge Function — all data over Supabase Postgres
   contracts/      shared API contracts
 /docs/            this spec, data model, decisions
 /seed/            products_seed.txt (awaiting owner edits: cost, qty/balance, reorder, unit)
@@ -64,7 +64,7 @@ codebase automatically updates everything.
 
 | Concern | Service |
 |---|---|
-| Everything (products, stock, customers, sales, invoices, receipts, transactions, MILS) | **MongoDB Atlas**, 7 section databases, via the `data-api` Supabase Edge Function (`supabase/functions/data-api/index.ts`) — this IS the production backend |
+| Everything (products, stock, customers, sales, invoices, receipts, transactions, MILS) | **Supabase Postgres** (`public.mtek_docs`), via the `data-api` Supabase Edge Function (`supabase/functions/data-api/index.ts`) — this IS the production backend. MongoDB was retired 2026-11-04 |
 | Auth & roles | **Supabase Auth** (email/password), role claims resolved server-side per request |
 | Files (PDFs, product/MILS photos) | **Supabase Storage** |
 | Offline resilience | Local Drift (SQLite) cache + sync queue — app works offline, syncs when online |

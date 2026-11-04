@@ -66,7 +66,7 @@ class AppStore extends ChangeNotifier {
   /// The live Supabase auth client (null until configured).
   RestClient? get remote => _remote;
 
-  /// The M-TEK data API client (MongoDB sections) — null until configured.
+  /// The M-TEK data API client (Supabase Postgres sections) — null until configured.
   ApiClient? get api => _api;
 
   // ---------------------------------------------------------------- init

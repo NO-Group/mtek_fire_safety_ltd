@@ -2,7 +2,7 @@
 
 The Flutter app in this folder is the whole product. There is no web/PWA
 version anymore (owner directive 2026-08-30). Both builds talk to the SAME
-server (Supabase Auth + the `data-api` Edge Function over MongoDB), so data
+server (Supabase Auth + the `data-api` Edge Function over Supabase Postgres), so data
 entered on the phone appears on the PC instantly.
 
 Production stock was populated once from the owner-provided `STOCK` directory.
@@ -85,5 +85,5 @@ dart run msix:create
 
 ## Sign in
 The CEO signs in with `mtekfiresafetyltd@gmail.com` + the company password.
-The server (Supabase + MongoDB) must be deployed first — see
+The server (Supabase Auth + Postgres) must be deployed first — see
 `supabase/README.md` in the repo root.

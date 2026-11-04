@@ -8,8 +8,8 @@
 #        SUPABASE_ACCESS_TOKEN  → Supabase dashboard → Account → Access Tokens
 #        SUPABASE_PROJECT_ID    → Supabase dashboard → Project Settings →
 #                                 General → Reference ID (kshuadjcflwlidupnqly)
-#   3. Supabase dashboard → Edge Functions → Secrets → add:
-#        MONGODB_URI, SUPABASE_SECRET_KEY, MTEK_CEO_UID
+#   3. NO Edge Function secrets: the runtime injects SUPABASE_URL and
+#      SUPABASE_SERVICE_ROLE_KEY. MongoDB/MONGODB_URI are retired.
 #   4. Push (or run this workflow) → function goes live:
 #        https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/health
 # ============================================================================

@@ -8,9 +8,11 @@
 #        SUPABASE_ACCESS_TOKEN  → Supabase dashboard → Account → Access Tokens
 #        SUPABASE_PROJECT_ID    → Supabase dashboard → Project Settings →
 #                                 General → Reference ID (kshuadjcflwlidupnqly)
-#   3. Supabase dashboard → Edge Functions → Secrets → add:
-#        MONGODB_URI, SUPABASE_SECRET_KEY, MTEK_CEO_UID
-#   4. Push (or run this workflow) → function goes live:
+#   3. NO Edge Function secrets to add. The runtime injects SUPABASE_URL and
+#      SUPABASE_SERVICE_ROLE_KEY; all data lives in this project's Postgres.
+#      (MONGODB_URI / SUPABASE_SECRET_KEY are NO LONGER used — MongoDB was
+#      retired 2026-11-04 after its Atlas SRV host disappeared from DNS.)
+#   4. Push (or run this workflow) → SQL bootstrap + function go live:
 #        https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/health
 # ============================================================================
 name: Deploy Edge Function
@@ -28,15 +30,32 @@ jobs:
       contents: write # commit the deploy log back for remote diagnostics
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Verify the Supabase-Postgres shim contract
+        run: |
+          set -euo pipefail
+          # 43 offline assertions cover every Mongo operator the route
+          # handlers use, plus the atomic serial allocator. No DB needed.
+          node --experimental-strip-types tools/pg_shim_test.mjs
+          if grep -q "npm:mongodb" supabase/functions/data-api/index.ts; then
+            echo "::error::data-api still imports the MongoDB driver"; exit 1
+          fi
+          if grep -q "Deno.env.get('MONGODB_URI')" supabase/functions/data-api/index.ts; then
+            echo "::error::data-api still reads MONGODB_URI"; exit 1
+          fi
+          echo "Postgres-only shim verified"
       - uses: supabase/setup-cli@v1
         with:
           version: latest
-      - name: Remove and verify obsolete Auth profile triggers
+      - name: Provision Postgres storage, remove obsolete Auth triggers, verify
         run: |
           set -euo pipefail
-          # Staff profiles live in MongoDB. Remove every user-defined
-          # auth.users trigger, then require the SQL result to prove zero
-          # remain. Never mask this repair as a successful deployment.
+          # Creates public.mtek_docs + mtek_next_serial() (the ONLY data
+          # store now), removes every user-defined auth.users trigger, then
+          # requires the SQL result to prove the provisioning and that zero
+          # triggers remain. Never mask this as a successful deployment.
           SQL=$(cat supabase/migrations/20260908160000_remove_auth_profile_trigger.sql)
           HTTP=$(curl -sS -o /tmp/sql.json -w '%{http_code}' \
             -X POST "https://api.supabase.com/v1/projects/${SUPABASE_PROJECT_ID}/database/query" \
@@ -49,8 +68,8 @@ jobs:
             echo "::error::Auth trigger repair HTTP $HTTP: $BODY"
             exit 1
           fi
-          if ! jq -e '.. | objects | select(has("verified")) | .verified == true and .auth_users_user_triggers == 0' /tmp/sql.json >/dev/null; then
-            echo "::error::Auth trigger repair was not verified: $BODY"
+          if ! jq -e '.. | objects | select(has("verified")) | .verified == true and .auth_users_user_triggers == 0 and .mtek_docs_ready == true and .mtek_next_serial_ready == true' /tmp/sql.json >/dev/null; then
+            echo "::error::Postgres storage / trigger repair was not verified: $BODY"
             exit 1
           fi
         env:
@@ -95,6 +114,10 @@ jobs:
           echo "final /health: $BODY"
           echo "$BODY" | grep -q '"ok":true' || { echo "::error::/health never returned ok:true — last body: ${BODY:0:120}"; exit 1; }
           echo "$BODY" | grep -q "\"version\":\"$WANT\"" || { echo "::error::live bundle version is NOT $WANT — last body: ${BODY:0:120}"; exit 1; }
+          # The version marker is unchanged by the Supabase-only migration,
+          # so also require the new storage marker. This stops a stale
+          # MongoDB bundle from ever passing verification again.
+          echo "$BODY" | grep -q '"storage":"supabase-postgres"' || { echo "::error::live bundle is still the MongoDB build — last body: ${BODY:0:120}"; exit 1; }
         env:
           SUPABASE_PROJECT_ID: ${{ secrets.SUPABASE_PROJECT_ID }}
       # TEMPORARY diagnostics: the Actions log host is unreachable from the

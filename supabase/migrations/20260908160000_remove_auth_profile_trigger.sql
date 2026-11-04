@@ -1,16 +1,100 @@
--- MFSL stores staff profiles in MongoDB through the data-api Edge Function.
--- A legacy public trigger on auth.users still attempted to mirror new users
--- into a removed/incompatible Postgres profile table, causing GoTrue's
--- "Database error creating new user" after the Auth row insert.
+-- ============================================================================
+-- M-TEK / data-api database bootstrap.
+-- Executed by .github/workflows/deploy-edge.yml ("Remove and verify obsolete
+-- Auth profile triggers") against the Management API BEFORE every function
+-- deploy. Keep the auditable verification SELECT as the LAST statement: the
+-- workflow's jq gate reads that result set to prove the repair succeeded.
+--
+-- 2026-11-04 owner directive: "Supabase alone is for our backend". The old
+-- MongoDB/Atlas cluster (mfsl.w5ifd7x.mongodb.net) no longer resolves in
+-- public DNS, so every data route returned `querySrv ENOTFOUND`. This file
+-- now provisions the replacement storage in THIS project's Postgres:
+--
+--   public.mtek_docs            (collection, id, doc jsonb) — ALL records
+--   public.mtek_next_serial()   — race-safe paper-book serial allocator
+--
+-- Serials deliberately live IN mtek_docs under collection 'serials', so
+-- /api/bootstrap, /api/settings (reseed), health?deep=1 and the allocator all
+-- read and write the SAME counter. There is no second serial table to drift.
+--
+-- Every statement is idempotent so re-running on each deploy is safe. RLS is
+-- enabled, anon/authenticated are revoked, and only service_role (the key the
+-- Edge Runtime injects) may touch the table.
+-- ============================================================================
+
+create table if not exists public.mtek_docs (
+  collection text         not null,
+  id          text        not null,
+  doc         jsonb       not null default '{}'::jsonb,
+  written_at  timestamptz not null default now(),
+  primary key (collection, id)
+);
+
+create index if not exists mtek_docs_collection_idx on public.mtek_docs (collection);
+
+alter table public.mtek_docs enable row level security;
+drop policy if exists mtek_docs_service_role on public.mtek_docs;
+create policy mtek_docs_service_role on public.mtek_docs
+  for all to service_role using (true) with check (true);
+
+revoke all on public.mtek_docs from anon, authenticated;
+grant usage on schema public to service_role;
+grant select, insert, update, delete on public.mtek_docs to service_role;
+
+-- Paper-book serials must NEVER be issued from a device/local counter, and two
+-- devices must never receive the same number. A single SQL statement with
+-- INSERT ... ON CONFLICT DO UPDATE takes a row lock and returns the new value,
+-- so concurrent document issuances cannot collide. The counter is stored in
+-- the same document table that peekSerials()/reseed already use.
+create or replace function public.mtek_next_serial(p_type text)
+returns integer
+language plpgsql
+security definer
+set search_path = public
+as $$
+declare
+  v integer;
+begin
+  insert into public.mtek_docs (collection, id, doc)
+  values (
+    'serials',
+    p_type,
+    jsonb_build_object('_id', p_type, 'last_used', 1)
+  )
+  on conflict (collection, id) do update
+    set doc = jsonb_set(
+          mtek_docs.doc,
+          '{last_used}',
+          to_jsonb(
+            coalesce((mtek_docs.doc ->> 'last_used')::numeric, 0)::integer + 1
+          )
+        ),
+        written_at = now()
+  returning (doc ->> 'last_used')::integer into v;
+  return v;
+end;
+$$;
+
+revoke all on function public.mtek_next_serial(text) from public, anon, authenticated;
+grant execute on function public.mtek_next_serial(text) to service_role;
+
+-- Ask PostgREST to pick up the new table / RPC immediately. Supabase also
+-- installs a DDL-watch event trigger, so this is belt-and-braces.
+notify pgrst, 'reload schema';
+
+-- ---------------------------------------------------------------------------
+-- Legacy repair: staff profiles are owned by the data-api (now Postgres),
+-- NOT by an auth.users trigger. A leftover trigger mirrored new users into a
+-- removed/incompatible Postgres profile table and made GoTrue fail with
+-- "Database error creating new user". Drop every user-defined trigger.
+-- Do not filter by function schema: legacy triggers may call public, auth or
+-- extensions functions, and filtering by public previously left one behind.
+-- ---------------------------------------------------------------------------
 DO $$
 DECLARE
   trigger_row record;
   remaining integer;
 BEGIN
-  -- Profiles are owned exclusively by MongoDB/data-api. Therefore this
-  -- project needs no user-defined trigger on auth.users. Do not filter by
-  -- function schema: legacy triggers may call public, auth, or extensions
-  -- functions, and filtering by public previously left the broken trigger.
   FOR trigger_row IN
     SELECT t.tgname
     FROM pg_trigger t
@@ -32,9 +116,18 @@ BEGIN
 END $$;
 
 -- Return an auditable result to the Management API/GitHub Actions log.
+-- The workflow requires `verified: true` and `auth_users_user_triggers: 0`.
 SELECT json_build_object(
   'auth_users_user_triggers', count(*),
-  'verified', count(*) = 0
+  'verified', count(*) = 0,
+  'storage', 'supabase-postgres',
+  'mtek_docs_ready',
+    (select count(*) > 0 from pg_tables
+     where schemaname = 'public' and tablename = 'mtek_docs'),
+  'mtek_next_serial_ready',
+    (select count(*) > 0 from pg_proc p
+     join pg_namespace n on n.oid = p.pronamespace
+     where n.nspname = 'public' and p.proname = 'mtek_next_serial')
 ) AS auth_trigger_repair
 FROM pg_trigger t
 WHERE t.tgrelid = 'auth.users'::regclass
