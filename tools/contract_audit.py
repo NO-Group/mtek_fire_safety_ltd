@@ -313,6 +313,15 @@ check('build workflow is triggered by app/ and ci/ changes',
 # --------------------------------------------------------------- 10. book types
 books = re.search(r'const BOOK_TYPES = \[([^\]]+)\]', idx)
 book_names = set(re.findall(r"'([^']+)'", books.group(1))) if books else set()
+migration_doc = read('docs/SUPABASE_MIGRATION.md')
+readme_doc = read('supabase/README.md')
+_dispatched = sum(1 for r in routes if r['probe'] in ('get', 'empty'))
+check(f'documentation states the exact live-sweep coverage ({_dispatched}/{len(routes)})',
+      f'**{_dispatched} of the {len(routes)} manifest routes**' in migration_doc
+      and f'{_dispatched} of {len(routes)} routes execute against real Supabase' in migration_doc
+      and f'{_dispatched} of the {len(routes)} routes live' in readme_doc,
+      'docs disagree with tools/api_contract.json')
+
 check('exactly 8 authoritative serial books are provisioned',
       len(book_names) == 8 and 'receipt' in book_names and 'invoice' in book_names,
       sorted(book_names))

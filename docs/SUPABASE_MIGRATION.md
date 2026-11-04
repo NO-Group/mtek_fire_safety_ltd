@@ -506,7 +506,7 @@ a build-failing gate. Nothing can drift silently again.
 
 ### The permanent gate
 
-`tools/contract_audit.py` (stdlib only, no dependencies) performs **39 checks**,
+`tools/contract_audit.py` (stdlib only, no dependencies) performs **40 checks**,
 each of which fails the build on any mismatch:
 
 1. `tools/api_contract.json` equals the 50 routes actually declared in
@@ -539,7 +539,7 @@ local gates (53 shim checks, static checks, session checks, esbuild, js-yaml,
 
 ### The exhaustive live sweep
 
-The authenticated E2E step now dispatches **48 of the 50 manifest routes** with
+The authenticated E2E step now dispatches **47 of the 50 manifest routes** with
 a real JWT:
 
 - **16 GET routes** — read-only, each called (with its declared query params)
@@ -588,6 +588,29 @@ workflow meant "no side effects". Three changes followed:
 That is exactly the point of the gate: the failure was found by a mechanical
 check, turned into a permanent invariant, and can no longer recur silently.
 
+### Evidence for this round
+
+- `225110c` — first exhaustive gate/sweep committed. Deploy `41899126016`
+  green (all 10 steps), build `41899128281` green (Android 11m36s, Windows
+  7m3s, `flutter test` passed). That first sweep consumed one phantom MILS
+  serial; live `/health?deep=1` showed `serials.mils: 1`.
+- `c0e93f8` — corrected, provably read-only sweep. Deploy `41900149097`
+  green (all 10 steps). Afterwards live `/health?deep=1` returned
+  `"serial_rpc":"ok"`, `"storage_roundtrip":"ok"` and **all 8 serial books
+  at 0** — the phantom counter is gone and no new one leaked.
+- Fresh rolling `ci` assets: `MFSL.Inventory.apk` 68,301,601 B (19:51:30Z),
+  `MFSL.Inventory.Setup.msix` 24,282,153 B (19:46:57Z),
+  `MFSL-Office-portable.zip` 67,492,693 B (19:46:58Z),
+  `last-edge-deploy.log` 4,519 B (19:48:03Z).
+- Local gates re-run after every edit: 40 contract checks, 53 shim checks,
+  static + session checks, esbuild parse, js-yaml on both workflows,
+  `bash -n ci/build-android.sh`, `node --check backend/scripts/verify-supabase.js`.
+- The GitHub Actions log host is unreachable from this sandbox, so the exact
+  `route sweep: N routes live-verified, 0 failed, 3 intentionally skipped`
+  line could not be read back here; however that step calls `fail()` (exit 1)
+  on any 5xx, non-JSON, unknown-route or missing-key result, and the run is
+  green — so zero failures is proven by the run status itself.
+
 ### What this proves — and what it cannot
 
 **Proven mechanically on every push:** all 50 routes exist and are named
@@ -596,7 +619,7 @@ the keys the client expects; all 20 collections, 5 RPCs and their grants are
 consistent; every operator used is implemented; all 8 version markers agree;
 no Mongo dependency/env var remains; no unguarded write or fire-and-forget
 write exists; serials cannot be set by a client; the docs snapshot is current.
-**Proven live on every deploy:** 48 of 50 routes execute against real Supabase
+**Proven live on every deploy:** 47 of 50 routes execute against real Supabase
 Postgres without a 5xx or an unknown-route error; deep health, serial RPC,
 storage round-trip, payment idempotency, document issuance and cleanup.
 
