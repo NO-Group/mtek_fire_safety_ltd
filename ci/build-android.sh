@@ -19,6 +19,13 @@
 # ============================================================================
 set -euo pipefail
 
+# --- 0. Exhaustive app-contract gate -----------------------------------------
+# Enumerates all 50 API routes, every client /api path and response key, the
+# 20 collections, 5 SQL RPCs and grants, operators, versions, dart-defines
+# and CI gates. ANY drift fails the build before Flutter is even installed.
+REPO_ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+python3 "$REPO_ROOT/tools/contract_audit.py"
+
 # Gradle 9 needs JDK >= 17; runners ship several JDKs, pin 17 when present.
 if [ -n "${JAVA_HOME_17_X64:-}" ]; then
   export JAVA_HOME="${JAVA_HOME_17_X64}"
@@ -96,13 +103,27 @@ fi
 # Publish each APK with a strictly increasing Android versionCode. Without
 # this, Android treats a newer download as the same/previous version instead
 # of offering an in-place upgrade.
-BUILD_NUMBER="${GITHUB_RUN_NUMBER:-6}"
-BUILD_NAME="0.3.0"
+# Single source of truth: the `version: X.Y.Z+N` line in app/pubspec.yaml.
+# The Edge Function advertises the SAME string on /health so installed builds
+# can detect a newer release; fail the build rather than ship a mismatch.
+PUB_VERSION="$(sed -n 's/^version:[[:space:]]*//p' pubspec.yaml | tr -d '\r' | head -1)"
+BUILD_NAME="${PUB_VERSION%%+*}"
+APP_BUILD_NUMBER="${PUB_VERSION##*+}"
+EDGE_VERSION="$(grep -o "const APP_VERSION = '[^']*'" ../supabase/functions/data-api/index.ts | head -1 | cut -d"'" -f2)"
+if [ -z "$PUB_VERSION" ] || [ "$PUB_VERSION" != "$EDGE_VERSION" ]; then
+  echo "::error::App version drift: pubspec.yaml='$PUB_VERSION' but data-api APP_VERSION='$EDGE_VERSION'. Both must match or the in-app update checker will be wrong."
+  exit 1
+fi
+# Android versionCode must strictly INCREASE for in-place upgrades, so keep
+# using the CI run number. The logical +N stays stable and is what the
+# updater compares (Android's OS version string may legitimately differ).
+ANDROID_VERSION_CODE="${GITHUB_RUN_NUMBER:-$APP_BUILD_NUMBER}"
+echo "App version $PUB_VERSION (Android versionCode $ANDROID_VERSION_CODE)"
 set +e
 flutter build apk --release \
   --build-name="$BUILD_NAME" \
-  --build-number="$BUILD_NUMBER" \
-  --dart-define="APP_VERSION=${BUILD_NAME}+${BUILD_NUMBER}" \
+  --build-number="$ANDROID_VERSION_CODE" \
+  --dart-define="APP_VERSION=${PUB_VERSION}" \
   > "${RUNNER_TEMP:-/tmp}/apk-build.log" 2>&1
 BUILD_RC=$?
 set -e
@@ -128,6 +149,7 @@ SHA="${GITHUB_SHA:-local}"
 REF="${GITHUB_REF_NAME:-local}"
 {
   echo "Auto build \`${SHA:0:7}\` ($REF), $(date -u '+%Y-%m-%d %H:%M UTC')."
+  echo "Version \`${PUB_VERSION}\` | Android versionCode \`${ANDROID_VERSION_CODE}\` | commit \`${SHA}\` | run \`${GITHUB_RUN_NUMBER:-local}\`."
   echo ""
   echo "These assets are RAW files - GitHub never re-zips release assets, so there is"
   echo "nothing to extract and no \"password protected\" errors. Ever."

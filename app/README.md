@@ -2,7 +2,7 @@
 
 The Flutter app in this folder is the whole product. There is no web/PWA
 version anymore (owner directive 2026-08-30). Both builds talk to the SAME
-server (Supabase Auth + the `data-api` Edge Function over MongoDB), so data
+server (Supabase Auth + the `data-api` Edge Function over Supabase Postgres), so data
 entered on the phone appears on the PC instantly.
 
 Production stock was populated once from the owner-provided `STOCK` directory.
@@ -10,6 +10,16 @@ Future products are entered or maintained through the app itself; application
 installation never re-seeds or overwrites the cloud catalogue:
 - **Stock → Add product** (name, category, cost, selling price, quantity,
   reorder level, unit, service toggle).
+
+## Staying signed in
+
+A user stays signed in until they tap **Sign out** — there is no inactivity
+timeout and no JWT-expiry logout. The session is stored in two places (the OS
+credential vault and the app-private `mtek_session.json`), so a wiped Android
+Keystore, an offline start or a rejected token refresh can never drop a user
+on the login screen; the workspace stays open with the local cache instead.
+See [`docs/SESSION_PERSISTENCE.md`](../docs/SESSION_PERSISTENCE.md) for the
+full write-up and the device test plan.
 
 ## Install the app (no local build needed)
 Every push to `main` that touches the app — and every manual run of
@@ -75,5 +85,5 @@ dart run msix:create
 
 ## Sign in
 The CEO signs in with `mtekfiresafetyltd@gmail.com` + the company password.
-The server (Supabase + MongoDB) must be deployed first — see
+The server (Supabase Auth + Postgres) must be deployed first — see
 `supabase/README.md` in the repo root.

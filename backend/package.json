@@ -2,13 +2,9 @@
   "name": "mtek-backend-ops",
   "version": "1.0.0",
   "private": true,
-  "description": "M-TEK ops tooling — one-off scripts to seed/verify the real MongoDB Atlas cluster and Supabase Auth. The actual production backend is the Supabase Edge Function at supabase/functions/data-api/index.ts; nothing here is deployed.",
+  "description": "M-TEK Supabase-only ops tooling. The production backend is the Supabase Edge Function at supabase/functions/data-api/index.ts; nothing here is deployed.",
   "scripts": {
-    "seed": "node scripts/seed-mongo.js",
-    "verify": "node scripts/verify-connections.js",
-    "verify:live": "node scripts/verify-live.js"
+    "verify": "node scripts/verify-supabase.js"
   },
-  "dependencies": {
-    "mongodb": "^6.8.0"
-  }
+  "dependencies": {}
 }

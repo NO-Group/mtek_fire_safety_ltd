@@ -53,7 +53,9 @@ Vercel, cPanel) or keep using the existing GitHub Pages workflow.
 
 See [`docs/SPEC.md`](docs/SPEC.md) for the agreed spec of the **M-Tek Inventory app** —
 one Flutter codebase in [`app/`](app/) targeting Android, Windows and a PWA served at
-`/app`. Backend: Supabase + MongoDB (`backend/`, credentials in gitignored `.env`).
+`/app`. Backend: Supabase only — Auth + the `data-api` Edge Function over Supabase
+Postgres (`supabase/`). `backend/` holds Supabase-only health-check tooling;
+it is not used by production.
 `seed/` holds the owner-editable product import file. `preview/` is a runnable
 design preview of the app's screens, including authenticated document workflows. Target PWA URL:
 `https://mtekfiresafetyltd.github.io/m-tek_fire_safety_ltd.org/` (company

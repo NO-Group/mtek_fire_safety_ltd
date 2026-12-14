@@ -4,7 +4,7 @@ export 'rest_client_io.dart' if (dart.library.html) 'rest_client_web.dart'
     show RestJsonResponse;
 
 /// Supabase client — AUTH ONLY (owner directive 2026-08-30). Business data
-/// never touches Supabase; it flows through ApiClient (MongoDB sections).
+/// never touches Postgres directly; it flows through ApiClient (data-api).
 class RestClient {
   final String baseUrl;
   final String apiKey;

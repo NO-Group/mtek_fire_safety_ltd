@@ -2,7 +2,7 @@
 // M-TEK DATA API — Supabase Edge Function (Deno). THE production backend.
 //
 //   Supabase  = AUTH ONLY (GoTrue + JWT verification)
-//   MongoDB   = ALL storage — 7 section databases on the owner's cluster
+//   Postgres = ALL storage — public.mtek_docs on THIS Supabase project
 //
 // STOCK IS NEVER SEEDED: the products collection starts EMPTY and is filled
 // through the app's own fields (Add product / Import TXT → /api/products/upsert).
@@ -12,22 +12,18 @@
 //   Supabase dashboard → Edge Functions → Create a new function → name it
 //   `data-api` → replace index.ts with THIS file → Deploy. That's all.
 //
-// Function secrets (dashboard → Edge Functions → Secrets):
-//   MONGODB_URI   (your Atlas connection string)
-//   SUPABASE_SECRET_KEY(S) — Supabase default, leave as-is
+// No external secrets: the Edge Runtime injects SUPABASE_URL and
+// SUPABASE_SERVICE_ROLE_KEY automatically. No external DB secret is read.
 //
 // The apps call:  https://kshuadjcflwlidupnqly.supabase.co/functions/v1/data-api/...
 //                 Authorization: Bearer <Supabase JWT>
 // ============================================================================
 
-import { MongoClient, ObjectId } from 'npm:mongodb@6.3.0';
-// DRIVER: official npm:mongodb. A 3-driver probe from a GitHub runner
-// (2026-09-03, same URI/second) showed Node mongodb + Deno npm:mongodb
-// CONNECTED while deno.land/x/mongo@v0.32.0 failed with Atlas "bad auth" —
-// the pure-Deno driver's SCRAM handshake is rejected by this cluster, so the
-// weeks of "bad auth" were never a credentials problem. The earlier npm
-// activation trouble was tied to the corrupted `data-api` function name,
-// which is no longer used (this is data-api2, delete+create on each deploy).
+// Storage is Supabase Postgres via PostgREST — no external DB driver.
+// The MongoDB driver is GONE. Atlas SRV DNS for mfsl.w5ifd7x.mongodb.net
+// stopped resolving (NXDOMAIN globally), which broke every data route. All
+// reads/writes now go to the project's own Postgres through PostgREST — the
+// same Supabase project that already provides Auth. Nothing else to configure.
 
 // ---- environment (Function secrets — see header comment above) --------------
 // SUPABASE_URL / SUPABASE_SERVICE_ROLE_KEY are auto-injected by the Supabase
@@ -47,6 +43,22 @@ const CEO_UID = Deno.env.get('MTEK_CEO_UID') ?? '';
 // Bundle marker returned by GET /health so a deploy can be VERIFIED from
 // the outside (bump whenever index.ts changes).
 const BUNDLE_VERSION = '2026-09-19-office-suite1';
+const STORAGE = 'supabase-postgres';
+
+// App release marker. The repo is PRIVATE, so devices cannot query the GitHub
+// Releases API without a token. /health (public, no JWT) carries this instead,
+// letting installed APK/MSIX builds check whether a newer one exists.
+// MUST equal `version:` in app/pubspec.yaml — ci/build-android.sh fails the
+// build when they drift, and the deploy gate asserts it on the live response.
+const APP_VERSION = '0.4.0+7';
+const APP_BUILD = 7;
+const APP_INFO = {
+  app_version: APP_VERSION,
+  app_build: APP_BUILD,
+  app_release_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/tag/ci',
+  app_apk_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/download/ci/MFSL.Inventory.apk',
+  app_windows_url: 'https://github.com/NO-Group/mtek_fire_safety_ltd/releases/download/ci/MFSL.Inventory.Setup.msix',
+};
 // True when this GoTrue user is the locked CEO identity (by UID or email).
 const isCeoUser = (id: unknown, email: unknown) =>
   String(id ?? '') === CEO_UID || String(email ?? '').toLowerCase() === CEO_EMAIL;
@@ -60,44 +72,537 @@ const CORS: Record<string, string> = {
   'Access-Control-Allow-Headers': 'authorization, content-type, apikey',
 };
 
-// ---- section databases (never entangled) ------------------------------------
-const DB = {
-  core: 'mtek_core', inventory: 'mtek_inventory', people: 'mtek_people',
-  billing: 'mtek_billing', mils: 'mtek_mils', documents: 'mtek_documents',
-  audit: 'mtek_audit',
-};
-const SECTION_DBS = Object.values(DB);
+// ---- logical collections inside public.mtek_docs ----------------------------
+// ONE Supabase Postgres table, not seven MongoDB databases. /health reports
+// this for deploy diagnostics; no app reads the field.
+const STORAGE_COLLECTIONS = [
+  'products', 'customers', 'sales', 'transactions', 'invoices', 'receipts',
+  'invoice_payments', 'payment_vouchers', 'stock_adjustments', 'stock_receipts',
+  'logs', 'archive', 'profiles', 'settings', 'serials', 'events',
+  'notifications', 'cloud_files', 'office_documents', 'office_files',
+];
 
-let client: MongoClient | null = null;
-async function db(name: string) {
-  if (!client) {
-    const c = new MongoClient(Deno.env.get('MONGODB_URI') ?? '', { serverSelectionTimeoutMS: 8000 });
-    await c.connect();
-    client = c;
+// ============================================================================
+// STORAGE — Supabase Postgres (PostgREST) ONLY. MongoDB/Atlas is RETIRED.
+//
+// Owner directive 2026-11-04: "Supabase alone is for our backend". The old
+// Atlas SRV host (mfsl.w5ifd7x.mongodb.net) no longer exists in public DNS,
+// so every data route failed with `querySrv ENOTFOUND` and the app showed
+// empty counters / "Document NOT issued".
+//
+// All records live in ONE table, public.mtek_docs(collection, id, doc jsonb),
+// created by supabase/migrations/20260908160000_remove_auth_profile_trigger.sql
+// which the deploy workflow executes before each function deploy. The Edge
+// Runtime injects SUPABASE_SERVICE_ROLE_KEY; it is the ONLY identity granted
+// access (anon/authenticated are explicitly revoked, RLS is on).
+//
+// The small Mongo-compatible collection API below exists so the ~50 route
+// handlers keep their exact behaviour AND their exact HTTP contract. No APK
+// change is required for this migration.
+// ============================================================================
+
+/// 24-hex id, matching the shape the Flutter app already treats as a
+/// server id (`_isServerId`). Constructing with no argument generates one.
+class ObjectId {
+  readonly hex: string;
+  constructor(value?: string) {
+    if (value === undefined || value === '') {
+      const bytes = new Uint8Array(12);
+      crypto.getRandomValues(bytes);
+      this.hex = [...bytes].map(b => b.toString(16).padStart(2, '0')).join('');
+    } else if (/^[0-9a-f]{24}$/i.test(value)) {
+      this.hex = value.toLowerCase();
+    } else {
+      throw new Error('Invalid ObjectId');
+    }
   }
-  return client.db(name);
+  toString() { return this.hex; }
+  toHexString() { return this.hex; }
+  toJSON() { return this.hex; }
 }
+
+// deno-lint-ignore no-explicit-any
+type AnyDoc = Record<string, any>;
+
+const PG_TABLE = 'mtek_docs';
+const PG_URL = `${SUPABASE_URL}/rest/v1`;
+const newId = () => new ObjectId().toString();
+const enc = (v: string) => encodeURIComponent(v);
+
+function idOf(v: unknown): string | null {
+  if (typeof v === 'string' && v) return v;
+  if (v instanceof ObjectId) return v.toString();
+  if (v && typeof v === 'object' && typeof (v as AnyDoc).toHexString === 'function') {
+    return String((v as AnyDoc).toHexString());
+  }
+  return null;
+}
+
+/// Fast path: a filter of exactly `{ _id: <id> }` becomes one indexed
+/// PostgREST lookup instead of scanning the whole collection.
+function directId(filter?: AnyDoc): string | null {
+  if (!filter) return null;
+  const keys = Object.keys(filter);
+  return keys.length === 1 && keys[0] === '_id' ? idOf(filter._id) : null;
+}
+
+async function pgRaw(method: string, path: string, body?: unknown,
+                     prefer = ''): Promise<Response> {
+  if (!SERVICE_ROLE) throw new Error('data-api has no service-role key — cannot reach Supabase Postgres');
+  const headers: Record<string, string> = {
+    apikey: SERVICE_ROLE,
+    Authorization: `Bearer ${SERVICE_ROLE}`,
+    'Content-Type': 'application/json',
+  };
+  if (prefer) headers.Prefer = prefer;
+  const res = await fetch(`${PG_URL}/${path}`, {
+    method, headers,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const text = await res.text();
+    throw new Error(`Supabase Postgres ${method} ${path.split('?')[0]} → ${res.status}: ${text.slice(0, 240)}`);
+  }
+  return res;
+}
+
+async function pgRequest(method: string, path: string, body?: unknown,
+                         prefer = ''): Promise<any> {
+  const res = await pgRaw(method, path, body, prefer);
+  const text = await res.text();
+  if (!text.trim()) return null;
+  try { return JSON.parse(text); } catch { return null; }
+}
+
+// deno-lint-ignore no-explicit-any
+const docsOf = (rows: unknown): AnyDoc[] => Array.isArray(rows)
+  ? rows.map((r: any) => r?.doc as AnyDoc).filter(Boolean) : [];
+
+async function pgRows(collection: string, filter?: AnyDoc,
+                      pageSize = 500): Promise<AnyDoc[]> {
+  const id = directId(filter);
+  if (id != null) {
+    // Point reads use a SQL function with a JSON body, NEVER a URL filter.
+    // Ids are user-supplied and PostgREST treats ',', '.', '(', ')', '"' and
+    // '\\' specially inside eq. values (offline keys contain ':'). Quoting
+    // those values was tried and FAILED against real PostgREST — the live
+    // health probe caught it — so no user-controlled value ever enters a URL.
+    const doc = await pgRequest('POST', 'rpc/mtek_doc_get',
+      { p_collection: collection, p_id: id });
+    return doc && typeof doc === 'object' ? [doc as AnyDoc] : [];
+  }
+  // `collection` is always one of the fixed internal names in
+  // STORAGE_COLLECTIONS (or __health__), i.e. [A-Za-z0-9_]+; plain eq. is safe.
+  const base = `${PG_TABLE}?collection=eq.${enc(collection)}&select=doc`;
+  // Supabase PostgREST caps one response at db-max-rows (default 1000). A
+  // single GET silently truncated find({}).limit(5000) and updateMany({}).
+  // Page with count=exact and stop on Content-Range / a short page.
+  const PAGE = pageSize;
+  const out: AnyDoc[] = [];
+  for (let offset = 0; offset < 100000; offset += PAGE) {
+    const res = await pgRaw('GET', `${base}&limit=${PAGE}&offset=${offset}`,
+                            undefined, 'count=exact');
+    const text = await res.text();
+    let parsed: unknown = null;
+    try { parsed = JSON.parse(text); } catch { /* empty body */ }
+    const page = docsOf(parsed);
+    out.push(...page);
+    const range = res.headers.get('content-range') ?? '';
+    const total = Number(range.split('/')[1] ?? '');
+    if (page.length < PAGE) break;
+    if (Number.isFinite(total) && out.length >= total) break;
+  }
+  return out;
+}
+
+async function pgPut(collection: string, id: string, doc: AnyDoc) {
+  // Upsert on the (collection, id) primary key. Used for inserts and upserts;
+  // updates go through pgCas() so concurrent writers cannot lose each other.
+  await pgRequest('POST', PG_TABLE,
+    { collection, id, doc }, 'resolution=merge-duplicates,return=minimal');
+}
+
+async function pgCas(collection: string, id: string,
+                     expected: AnyDoc, next: AnyDoc): Promise<boolean> {
+  // Compare-and-swap in ONE SQL statement: the UPDATE only lands if the row
+  // still holds exactly the document we read. A null result means another
+  // device won the race, so the caller re-reads and retries. This restores
+  // the atomicity Mongo's $inc gave stock decrements and serial counters.
+  try {
+    const r = await pgRequest('POST', 'rpc/mtek_cas_update',
+      { p_collection: collection, p_id: id, p_expected: expected, p_next: next });
+    const v = Array.isArray(r) ? r[0] : r;
+    return !(v === null || v === undefined || v === false);
+  } catch (e) {
+    // Only degrade when the RPC genuinely does not exist (SQL not applied
+    // yet). A real DB/network error must surface — silently downgrading to a
+    // plain write would hide lost updates.
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/mtek_cas_update|could not find the function|does not exist|PGRST202|\b404\b/i.test(msg)) throw e;
+    console.error('mtek_cas_update not installed, using non-atomic write:', msg);
+    await pgPut(collection, id, next);
+    return true;
+  }
+}
+
+async function pgCasUpsert(collection: string, id: string,
+                           expected: AnyDoc | null, next: AnyDoc): Promise<boolean> {
+  // Atomic insert-or-update. `expected` is null when we read no row, so the
+  // ON CONFLICT branch only fires if another writer created it first — in
+  // that case the WHERE fails, no row is returned, and the caller re-reads
+  // and retries through the normal CAS path. Closes the last-writer-wins gap
+  // that $setOnInsert / $max / nextSerial()'s fallback used to have.
+  try {
+    const r = await pgRequest('POST', 'rpc/mtek_cas_upsert',
+      { p_collection: collection, p_id: id, p_expected: expected, p_next: next });
+    const v = Array.isArray(r) ? r[0] : r;
+    return !(v === null || v === undefined || v === false);
+  } catch (e) {
+    const msg = e instanceof Error ? e.message : String(e);
+    if (!/mtek_cas_upsert|could not find the function|does not exist|PGRST202|\b404\b/i.test(msg)) throw e;
+    console.error('mtek_cas_upsert not installed, using non-atomic upsert:', msg);
+    await pgPut(collection, id, next);
+    return true;
+  }
+}
+
+async function pgDelete(collection: string, id: string) {
+  // JSON body RPC for the same reason as pgRows: no id ever reaches a URL.
+  await pgRequest('POST', 'rpc/mtek_doc_delete',
+    { p_collection: collection, p_id: id });
+}
+
+// ---- Mongo query emulation --------------------------------------------------
+function valuesAt(value: unknown, parts: string[]): unknown[] {
+  if (parts.length === 0) return [value];
+  if (Array.isArray(value)) return value.flatMap(e => valuesAt(e, parts));
+  if (value == null || typeof value !== 'object') return [undefined];
+  const [head, ...rest] = parts;
+  return valuesAt((value as AnyDoc)[head], rest);
+}
+function scalarAt(doc: AnyDoc, path: string): unknown {
+  return valuesAt(doc, path.split('.'))[0];
+}
+const same = (a: unknown, b: unknown) => {
+  const norm = (v: unknown) => v instanceof ObjectId ? v.toString() : v;
+  const x = norm(a), y = norm(b);
+  if (x === y) return true;
+  if (x != null && y != null && typeof x === 'object' && typeof y === 'object') {
+    return JSON.stringify(x) === JSON.stringify(y);
+  }
+  return false;
+};
+function num(v: unknown) { return Number(v ?? 0) || 0; }
+
+function exprValue(doc: AnyDoc, e: unknown): unknown {
+  if (typeof e === 'string' && e.startsWith('$')) return num(scalarAt(doc, e.slice(1)));
+  if (e && typeof e === 'object' && !Array.isArray(e)) {
+    const o = e as AnyDoc;
+    if ('$add' in o) return (o.$add as unknown[]).reduce<number>((a, x) => a + num(exprValue(doc, x)), 0);
+  }
+  return e;
+}
+function matchExpr(doc: AnyDoc, e: AnyDoc): boolean {
+  if ('$gte' in e) return num(exprValue(doc, e.$gte[0])) >= num(exprValue(doc, e.$gte[1]));
+  if ('$lte' in e) return num(exprValue(doc, e.$lte[0])) <= num(exprValue(doc, e.$lte[1]));
+  if ('$gt' in e) return num(exprValue(doc, e.$gt[0])) > num(exprValue(doc, e.$gt[1]));
+  if ('$lt' in e) return num(exprValue(doc, e.$lt[0])) < num(exprValue(doc, e.$lt[1]));
+  return true;
+}
+function matchField(values: unknown[], cond: unknown): boolean {
+  const c: AnyDoc = (cond && typeof cond === 'object' && !(cond instanceof ObjectId) &&
+    Object.keys(cond as AnyDoc).some(k => k.startsWith('$')))
+    ? cond as AnyDoc : { $eq: cond };
+  for (const [op, expected] of Object.entries(c)) {
+    switch (op) {
+      case '$eq':   if (!values.some(v => same(v, expected))) return false; break;
+      case '$ne':   if (values.some(v => same(v, expected))) return false; break;
+      case '$in':   if (!(expected as unknown[]).some(x => values.some(v => same(v, x)))) return false; break;
+      case '$nin':  if ((expected as unknown[]).some(x => values.some(v => same(v, x)))) return false; break;
+      // Mongo compares numbers numerically and strings lexicographically.
+      // History pagination uses `$lt: <ISO timestamp>`, so blindly coercing
+      // to Number() would make every date comparison false.
+      case '$gt':
+      case '$gte':
+      case '$lt':
+      case '$lte': {
+        const numeric = typeof expected === 'number' ||
+          (typeof expected === 'string' && expected.trim() !== '' && Number.isFinite(Number(expected)));
+        const hits = values.some(v => {
+          if (v == null) return false;
+          const c = numeric
+            ? (typeof v === 'number' || (typeof v === 'string' && Number.isFinite(Number(v)))
+                ? num(v) - Number(expected)
+                : -1)
+            : compareValues(v, expected);
+          return op === '$gt' ? c > 0 : op === '$gte' ? c >= 0 : op === '$lt' ? c < 0 : c <= 0;
+        });
+        if (!hits) return false;
+        break;
+      }
+      case '$exists': {
+        const found = values.some(v => v !== undefined);
+        if (found !== Boolean(expected)) return false;
+        break;
+      }
+      case '$regex': {
+        const flags = String(c.$options ?? '');
+        let re: RegExp;
+        try { re = new RegExp(String(expected), flags); } catch { return false; }
+        if (!values.some(v => v != null && re.test(String(v)))) return false;
+        break;
+      }
+      case '$options': break; // consumed by $regex
+      default: break;
+    }
+  }
+  return true;
+}
+function matchDoc(doc: AnyDoc, filter: AnyDoc = {}): boolean {
+  for (const [key, cond] of Object.entries(filter)) {
+    if (key === '$expr') { if (!matchExpr(doc, cond as AnyDoc)) return false; continue; }
+    if (key === '$or') {
+      if (!(cond as AnyDoc[]).some(sub => matchDoc(doc, sub))) return false;
+      continue;
+    }
+    if (key === '$and') {
+      if (!(cond as AnyDoc[]).every(sub => matchDoc(doc, sub))) return false;
+      continue;
+    }
+    if (!matchField(valuesAt(doc, key.split('.')), cond)) return false;
+  }
+  return true;
+}
+function compareValues(a: unknown, b: unknown): number {
+  if (a == null && b == null) return 0;
+  if (a == null) return -1;
+  if (b == null) return 1;
+  if (typeof a === 'number' && typeof b === 'number') return a - b;
+  // A number imported as a JSON string must still sort numerically
+  // ('10' after '9', not before it). ISO timestamps stay lexicographic.
+  if (typeof a === 'string' && typeof b === 'string' &&
+      a.trim() !== '' && b.trim() !== '' &&
+      Number.isFinite(Number(a)) && Number.isFinite(Number(b))) {
+    return Number(a) - Number(b);
+  }
+  const x = a instanceof ObjectId ? a.toString() : String(a);
+  const y = b instanceof ObjectId ? b.toString() : String(b);
+  return x < y ? -1 : x > y ? 1 : 0;
+}
+
+// ---- Mongo update emulation -------------------------------------------------
+function setPath(doc: AnyDoc, path: string, value: unknown) {
+  const parts = path.split('.');
+  let cur = doc;
+  for (let i = 0; i < parts.length - 1; i++) {
+    const p = parts[i];
+    if (cur[p] == null || typeof cur[p] !== 'object') cur[p] = {};
+    cur = cur[p];
+  }
+  cur[parts[parts.length - 1]] = value;
+}
+function applyUpdate(doc: AnyDoc, update: AnyDoc, isInsert: boolean) {
+  const hasOps = Object.keys(update).some(k => k.startsWith('$'));
+  if (!hasOps) {
+    const id = doc._id;
+    for (const k of Object.keys(doc)) delete doc[k];
+    doc._id = id;
+    Object.assign(doc, update);
+    doc._id = id;
+    return;
+  }
+  for (const [op, spec] of Object.entries(update)) {
+    const fields = (spec ?? {}) as AnyDoc;
+    switch (op) {
+      case '$set':
+        for (const [k, v] of Object.entries(fields)) setPath(doc, k, v);
+        break;
+      case '$setOnInsert':
+        if (isInsert) for (const [k, v] of Object.entries(fields)) setPath(doc, k, v);
+        break;
+      case '$inc':
+        for (const [k, v] of Object.entries(fields)) setPath(doc, k, num(scalarAt(doc, k)) + num(v));
+        break;
+      case '$max':
+        for (const [k, v] of Object.entries(fields)) {
+          const cur = num(scalarAt(doc, k));
+          if (num(v) > cur) setPath(doc, k, num(v));
+        }
+        break;
+      case '$unset':
+        for (const k of Object.keys(fields)) {
+          const parts = k.split('.');
+          let cur: AnyDoc = doc;
+          for (let i = 0; i < parts.length - 1; i++) {
+            if (cur[parts[i]] == null) { cur = {}; break; }
+            cur = cur[parts[i]];
+          }
+          if (cur && typeof cur === 'object') delete cur[parts[parts.length - 1]];
+        }
+        break;
+      case '$push':
+        for (const [k, v] of Object.entries(fields)) {
+          const current = scalarAt(doc, k);
+          const arr: unknown[] = Array.isArray(current) ? [...current] : [];
+          let additions: unknown[] = [v];
+          let slice: number | null = null;
+          if (v && typeof v === 'object' && '$each' in (v as AnyDoc)) {
+            const spec = v as AnyDoc;
+            additions = Array.isArray(spec.$each) ? spec.$each : [spec.$each];
+            if (typeof spec.$slice === 'number') slice = spec.$slice;
+          }
+          arr.push(...additions);
+          setPath(doc, k, slice == null ? arr : (slice < 0 ? arr.slice(slice) : arr.slice(0, slice)));
+        }
+        break;
+      default: break;
+    }
+  }
+}
+
+class Cursor {
+  private sortSpec: AnyDoc = {};
+  private take = Number.MAX_SAFE_INTEGER;
+  private skipCount = 0;
+  private pending: Promise<AnyDoc[]>;
+  private filter: AnyDoc;
+  constructor(pending: Promise<AnyDoc[]>, filter: AnyDoc) {
+    this.pending = pending;
+    this.filter = filter;
+  }
+  sort(spec: AnyDoc) { this.sortSpec = spec; return this; }
+  limit(n: number) { this.take = n; return this; }
+  skip(n: number) { this.skipCount = n; return this; }
+  async toArray(): Promise<AnyDoc[]> {
+    const rows = (await this.pending).filter(r => matchDoc(r, this.filter));
+    const keys = Object.entries(this.sortSpec);
+    if (keys.length) rows.sort((a, b) => {
+      for (const [k, dir] of keys) {
+        const c = compareValues(scalarAt(a, k), scalarAt(b, k));
+        if (c) return Number(dir) < 0 ? -c : c;
+      }
+      return 0;
+    });
+    return rows.slice(this.skipCount, this.skipCount + this.take);
+  }
+}
+
+class PgCollection {
+  readonly name: string;
+  constructor(name: string) { this.name = name; }
+  find(filter: AnyDoc = {}) { return new Cursor(pgRows(this.name, filter), filter); }
+  async findOne(filter: AnyDoc = {}): Promise<AnyDoc | null> {
+    const rows = await pgRows(this.name, filter);
+    return rows.find(r => matchDoc(r, filter)) ?? null;
+  }
+  async insertOne(doc: AnyDoc) {
+    const raw = doc._id;
+    const id = raw == null ? newId() : (idOf(raw) ?? String(raw));
+    const full: AnyDoc = { ...doc, _id: id };
+    await pgPut(this.name, id, full);
+    return { acknowledged: true, insertedId: id };
+  }
+  private async casWrite(existing: AnyDoc, update: AnyDoc): Promise<AnyDoc | null> {
+    const id = idOf(existing._id) ?? String(existing._id);
+    const next: AnyDoc = structuredClone(existing);
+    applyUpdate(next, update, false);
+    next._id = id;
+    return await pgCas(this.name, id, existing, next) ? next : null;
+  }
+  async updateOne(filter: AnyDoc, update: AnyDoc,
+                  options: { upsert?: boolean } = {}) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const rows = await pgRows(this.name, filter);
+      const existing = rows.find(r => matchDoc(r, filter));
+      if (!existing) {
+        if (!options.upsert) return { matchedCount: 0, modifiedCount: 0, upsertedCount: 0 };
+        const id = directId(filter) ?? newId();
+        const doc: AnyDoc = { _id: id };
+        applyUpdate(doc, update, true);
+        doc._id = id;
+        if (await pgCasUpsert(this.name, id, null, doc)) {
+          return { matchedCount: 0, modifiedCount: 0, upsertedCount: 1, upsertedId: id };
+        }
+        // Someone inserted first. Re-read; the next pass treats it as an
+        // existing row and applies the update through the CAS path.
+        continue;
+      }
+      if (await this.casWrite(existing, update)) {
+        return { matchedCount: 1, modifiedCount: 1, upsertedCount: 0 };
+      }
+    }
+    throw new Error('Concurrent update conflict — please retry');
+  }
+  async updateMany(filter: AnyDoc, update: AnyDoc) {
+    const rows = (await pgRows(this.name, filter)).filter(r => matchDoc(r, filter));
+    for (const row of rows) {
+      await this.updateOne({ _id: row._id }, update);
+    }
+    return { matchedCount: rows.length, modifiedCount: rows.length };
+  }
+  async deleteOne(filter: AnyDoc) {
+    const rows = await pgRows(this.name, filter);
+    const existing = rows.find(r => matchDoc(r, filter));
+    if (!existing) return { acknowledged: true, deletedCount: 0 };
+    await pgDelete(this.name, idOf(existing._id) ?? String(existing._id));
+    return { acknowledged: true, deletedCount: 1 };
+  }
+  async deleteMany(filter: AnyDoc) {
+    const rows = (await pgRows(this.name, filter)).filter(r => matchDoc(r, filter));
+    for (const row of rows) await pgDelete(this.name, idOf(row._id) ?? String(row._id));
+    return { acknowledged: true, deletedCount: rows.length };
+  }
+  async findOneAndUpdate(filter: AnyDoc, update: AnyDoc,
+                         options: { returnDocument?: string; upsert?: boolean } = {}) {
+    for (let attempt = 0; attempt < 4; attempt++) {
+      const rows = await pgRows(this.name, filter);
+      const existing = rows.find(r => matchDoc(r, filter));
+      if (!existing) {
+        if (!options.upsert) return null;
+        const id = directId(filter) ?? newId();
+        const doc: AnyDoc = { _id: id };
+        applyUpdate(doc, update, true);
+        doc._id = id;
+        if (await pgCasUpsert(this.name, id, null, doc)) {
+          return options.returnDocument === 'before' ? null : doc;
+        }
+        continue;
+      }
+      const next = await this.casWrite(existing, update);
+      if (next) return options.returnDocument === 'before' ? existing : next;
+    }
+    throw new Error('Concurrent update conflict — please retry');
+  }
+}
+
+const collectionCache = new Map<string, PgCollection>();
+const collection = (name: string): Promise<PgCollection> => {
+  let c = collectionCache.get(name);
+  if (!c) { c = new PgCollection(name); collectionCache.set(name, c); }
+  return Promise.resolve(c);
+};
+
 const coll = {
-  serials: () => db(DB.core).then(d => d.collection('serials')),
-  settings: () => db(DB.core).then(d => d.collection('settings')),
-  products: () => db(DB.inventory).then(d => d.collection('products')),
-  adjustments: () => db(DB.inventory).then(d => d.collection('stock_adjustments')),
-  stockReceipts: () => db(DB.inventory).then(d => d.collection('stock_receipts')),
-  profiles: () => db(DB.people).then(d => d.collection('profiles')),
-  customers: () => db(DB.people).then(d => d.collection('customers')),
-  sales: () => db(DB.billing).then(d => d.collection('sales')),
-  txns: () => db(DB.billing).then(d => d.collection('transactions')),
-  invoices: () => db(DB.billing).then(d => d.collection('invoices')),
-  receipts: () => db(DB.billing).then(d => d.collection('receipts')),
-  payments: () => db(DB.billing).then(d => d.collection('invoice_payments')),
-  vouchers: () => db(DB.billing).then(d => d.collection('payment_vouchers')),
-  mils: () => db(DB.mils).then(d => d.collection('logs')),
-  archive: () => db(DB.documents).then(d => d.collection('archive')),
-  cloudDocs: () => db(DB.documents).then(d => d.collection('cloud_files')),
-  officeDocs: () => db(DB.documents).then(d => d.collection('office_documents')),
-  officeFiles: () => db(DB.documents).then(d => d.collection('office_files')),
-  audit: () => db(DB.audit).then(d => d.collection('events')),
-  notifications: () => db(DB.core).then(d => d.collection('notifications')),
+  serials: () => collection('serials'),
+  settings: () => collection('settings'),
+  products: () => collection('products'),
+  adjustments: () => collection('stock_adjustments'),
+  stockReceipts: () => collection('stock_receipts'),
+  profiles: () => collection('profiles'),
+  customers: () => collection('customers'),
+  sales: () => collection('sales'),
+  txns: () => collection('transactions'),
+  invoices: () => collection('invoices'),
+  receipts: () => collection('receipts'),
+  payments: () => collection('invoice_payments'),
+  vouchers: () => collection('payment_vouchers'),
+  mils: () => collection('logs'),
+  archive: () => collection('archive'),
+  cloudDocs: () => collection('cloud_files'),
+  officeDocs: () => collection('office_documents'),
+  officeFiles: () => collection('office_files'),
+  audit: () => collection('events'),
+  notifications: () => collection('notifications'),
 };
 
 // ---- helpers ----------------------------------------------------------------
@@ -138,7 +643,7 @@ async function notify(kind: string, title: string, message: string, ref: string,
   } catch { /* never break a request because a notification failed to save */ }
 }
 
-// ---- auth: Supabase JWT → MongoDB profile ------------------------------------
+// ---- auth: Supabase JWT → Postgres profile -----------------------------------
 interface Profile {
   uid: string; email: string; name: string; role: string;
 }
@@ -152,7 +657,7 @@ async function hmacHex(message: string, key: string): Promise<string> {
 
 const profileCache = new Map<string, { value: Profile; expires: number }>();
 
-/// Passport photos belong in MongoDB, never Supabase Auth metadata. Auth
+/// Passport photos belong in the database, never Supabase Auth metadata. Auth
 /// metadata is embedded in every JWT; a base64 passport photo made the
 /// Authorization header exceed the Edge gateway limit and produced HTTP 520.
 async function removePhotoFromAuthMetadata(user: Record<string, unknown>): Promise<boolean> {
@@ -246,7 +751,17 @@ async function findDuplicateCustomer(name: string, phone: string) {
 }
 
 // ---- core provisioning (serials from 000000001, REAL owner catalogue) -------
-async function ensureCore() {
+// Runs once per Edge isolate. Each upsert used to be a read + write on every
+// /api/bootstrap poll (the app polls frequently); sharing a single in-flight
+// promise keeps that cost to one cold start without changing the result.
+let coreReady: Promise<void> | null = null;
+function ensureCore(): Promise<void> {
+  if (!coreReady) {
+    coreReady = provisionCore().catch(e => { coreReady = null; throw e; });
+  }
+  return coreReady;
+}
+async function provisionCore() {
   const s = await coll.serials();
   for (const t of BOOK_TYPES) {
     await s.updateOne({ _id: t }, { $setOnInsert: { last_used: 0 } }, { upsert: true });
@@ -257,9 +772,23 @@ async function ensureCore() {
     } }, { upsert: true });
   });
   // Purge obsolete secondary-signing credentials from all staff profiles.
-  await (await coll.profiles()).updateMany({}, { $unset: { sig_salt: '', sig_hash: '' } });
+  // No-op on a fresh store: there are no profiles to scan yet.
+  const existing = await (await coll.profiles()).find({}).toArray();
+  if (existing.some(p => p.sig_salt !== undefined || p.sig_hash !== undefined)) {
+    await (await coll.profiles()).updateMany({}, { $unset: { sig_salt: '', sig_hash: '' } });
+  }
 }
 async function nextSerial(type: string): Promise<number> {
+  // Atomic: INSERT ... ON CONFLICT DO UPDATE SET last_used = last_used + 1.
+  // A read-then-write shim could hand the same paper-book number to two
+  // devices, which the owner explicitly forbids (no offline-issued serials).
+  try {
+    const v = await pgRequest('POST', 'rpc/mtek_next_serial', { p_type: type });
+    const n = Number(Array.isArray(v) ? v[0] : v);
+    if (Number.isFinite(n) && n > 0) return n;
+  } catch (e) {
+    console.error('mtek_next_serial RPC unavailable, using fallback:', e);
+  }
   const out = await (await coll.serials()).findOneAndUpdate(
     { _id: type } as Record<string, unknown>, { $inc: { last_used: 1 } },
     { upsert: true, returnDocument: 'after' });
@@ -268,8 +797,96 @@ async function nextSerial(type: string): Promise<number> {
 async function peekSerials(): Promise<Record<string, number>> {
   const rows = await (await coll.serials()).find({}).toArray();
   const out: Record<string, number> = {};
-  for (const r of rows) if (r._id !== 'seeded') out[String(r._id)] = Number(r.last_used ?? 0);
+  // '__health_probe__' is a reserved throwaway counter used only to prove
+  // the atomic allocator is reachable; never expose it to the apps.
+  for (const r of rows) {
+    const k = String(r._id);
+    if (k !== 'seeded' && !k.startsWith('__')) out[k] = Number(r.last_used ?? 0);
+  }
   return out;
+}
+
+/// Live proof that POST /api/docs/issue can obtain a SERVER-assigned serial.
+/// Uses a reserved counter so it never consumes a real paper-book number.
+/// nextSerial() also has a non-atomic fallback, so this makes a broken RPC
+/// visible instead of silently downgrading serial uniqueness.
+async function probeSerialRpc(): Promise<string> {
+  try {
+    const v = await pgRequest('POST', 'rpc/mtek_next_serial', { p_type: '__health_probe__' });
+    const n = Number(Array.isArray(v) ? v[0] : v);
+    return Number.isFinite(n) && n > 0 ? 'ok' : 'unexpected response';
+  } catch (e) {
+    return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 120)}`;
+  }
+}
+
+/// Full CRUD round-trip against REAL Supabase Postgres (not the mock used by
+/// tools/pg_shim_test.mjs). Uses a reserved throwaway collection and cleans
+/// up after itself, so it is safe on every deep health poll. Proves insert,
+/// filter/read, $inc+$set update, sort/limit and delete all work in production.
+async function probeStorageRoundTrip(): Promise<string> {
+  const c = new PgCollection('__health__');
+  // Every deep-health poll gets its OWN nonce. Two overlapping polls (CI's
+  // health gate plus a manual check) previously shared these fixed ids: one
+  // poll's finally/deleteMany removed the other's page rows and produced a
+  // spurious "pagination failed: got 4/5", which could fail a good deploy.
+  const nonce = crypto.randomUUID().replace(/-/g, '').slice(0, 12);
+  const probeLabel = `probe-${nonce}`;
+  const upLabel = `updated-${nonce}`;
+  const upsertLabel = `upsert-${nonce}`;
+  const pageLabel = `page-${nonce}`;
+  // Deliberately hostile id: comma, dot, parentheses, quotes and a backslash.
+  // These are exactly the characters that broke `eq.` URL filters. Proves on
+  // every deploy that point reads/deletes travel through JSON-body RPCs and
+  // survive arbitrary ids; if that ever regresses the deploy gate fails.
+  const id = `__roundtrip__,filter.(probe)"q\\z-${nonce}`;
+  const upId = `__upsert_probe__-${nonce}`;
+  const pageIds = Array.from({ length: 5 }, (_, i) => `__page__${nonce}-${i}`);
+  try {
+    await c.insertOne({ _id: id, label: probeLabel, n: 1 });
+    const found = await c.findOne({ _id: id });
+    if (!found || found.label !== probeLabel) return 'insert/read failed';
+    const upd = await c.updateOne(
+      { _id: id, n: { $gte: 1 } },
+      { $inc: { n: 2 }, $set: { label: upLabel } });
+    const after = await c.findOne({ _id: id });
+    if (!upd.modifiedCount || Number(after?.n) !== 3 || after?.label !== upLabel) {
+      return 'update failed';
+    }
+    const listed = await c.find({ label: upLabel }).sort({ n: -1 }).limit(5).toArray();
+    if (listed.length !== 1) return 'filter/sort failed';
+    const del = await c.deleteOne({ _id: id });
+    if (del.deletedCount !== 1 || await c.findOne({ _id: id })) return 'delete failed';
+
+    // Prove the atomic upsert RPC (used by $setOnInsert, $max and the
+    // nextSerial() fallback) works on real Postgres — not just the mock.
+    const up = await c.updateOne({ _id: upId },
+      { $setOnInsert: { v: 1, label: upsertLabel } }, { upsert: true });
+    if (up.upsertedCount !== 1) return 'atomic upsert failed';
+    const upDoc = await c.findOne({ _id: upId });
+    if (Number(upDoc?.v) !== 1) return 'atomic upsert readback failed';
+    await c.deleteOne({ _id: upId });
+
+    // Prove real PostgREST pagination (count=exact / limit / offset /
+    // Content-Range), not just the mocked shim. Five rows with pageSize=2
+    // forces three GETs and catches the 1000-row cap silently truncating.
+    // Only OUR nonce-tagged rows are counted, so a concurrent poll's rows
+    // cannot change the result; pgRows still fetches every page.
+    for (let i = 0; i < pageIds.length; i++) {
+      await c.insertOne({ _id: pageIds[i], label: pageLabel, n: i });
+    }
+    const paged = await pgRows('__health__', undefined, 2);
+    const mine = pageIds.filter(pid => paged.some(r => String(r._id) === pid));
+    if (mine.length !== 5) return `pagination failed: got ${mine.length}/5`;
+    await c.deleteMany({ label: pageLabel });
+    return 'ok';
+  } catch (e) {
+    return `unavailable: ${String((e as Error)?.message ?? e).slice(0, 140)}`;
+  } finally {
+    try { await c.deleteOne({ _id: id }); } catch { /* best-effort cleanup */ }
+    try { await c.deleteOne({ _id: upId }); } catch { /* best-effort */ }
+    try { await c.deleteMany({ label: pageLabel }); } catch { /* best-effort */ }
+  }
 }
 
 // ---- router -----------------------------------------------------------------
@@ -308,11 +925,17 @@ Deno.serve(async (req: Request) => {
           const payload = { products, customers, txns,
             receipts: receipts.map(({ customer_signature: _s, ...r }) => r), invoices, docs,
             sales: sales.map(({ customer_signature: _s, ...r }) => r), mils, adjustments };
-          return json({ ok: true, version: BUNDLE_VERSION, bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
+          return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO,
+            serial_rpc: await probeSerialRpc(),
+            storage_roundtrip: await probeStorageRoundTrip(),
+            bootstrap_bytes: new TextEncoder().encode(JSON.stringify(payload)).length });
         }
-        return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS, serials: await peekSerials() });
+        return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO,
+          collections: STORAGE_COLLECTIONS, serials: await peekSerials(),
+          serial_rpc: await probeSerialRpc(),
+          storage_roundtrip: await probeStorageRoundTrip() });
       }
-      return json({ ok: true, version: BUNDLE_VERSION, databases: SECTION_DBS });
+      return json({ ok: true, version: BUNDLE_VERSION, storage: STORAGE, ...APP_INFO, collections: STORAGE_COLLECTIONS });
     }
 
     // ---- public auth: email + password sign-in (Supabase GoTrue proxy) ----
@@ -414,12 +1037,12 @@ Deno.serve(async (req: Request) => {
     }
     // ---- public auth: real self sign-up (owner directive 2026-09-01) ----
     // Creates an ACTUAL Supabase Auth user via the Admin API (service-role
-    // key, never exposed to the client) and seeds its MongoDB profile with
+    // key, never exposed to the client) and seeds its Postgres profile with
     // role='sales' — self-signup can never grant admin/CEO authority; an
     // hash is bound immediately (there is no other first-bind path for
     // non-CEO accounts), so a brand-new account can sign documents right away.
     // Also collects a phone number (stored on the real Supabase auth.users
-    // row so it shows in the dashboard, AND mirrored into the MongoDB
+    // row so it shows in the dashboard, AND mirrored into the Postgres
     // profile) and a RECOVERY STRING (≥15 chars, hashed with its own HMAC
     // POST /api/auth/reset-password for a mail/OTP-free password reset
     // (owner directive 2026-09-01).
@@ -461,7 +1084,7 @@ Deno.serve(async (req: Request) => {
         const msg = String((created as Record<string, unknown>).msg ?? (created as Record<string, unknown>).error_description ?? (created as Record<string, unknown>).error ?? '');
         const duplicate = createRes.status === 422 || /already.*(registered|exists)/i.test(msg);
         if (duplicate) {
-          // Recover an orphaned Auth user left by an earlier Mongo profile
+          // Recover an orphaned Auth user left by an earlier profile
           // failure: prove ownership with the supplied password, then finish
           // creating the missing profile instead of permanently blocking signup.
           const login = await fetch(`${SUPABASE_URL}/auth/v1/token?grant_type=password`, {
@@ -484,7 +1107,7 @@ Deno.serve(async (req: Request) => {
         // A phone-related rejection (e.g. an SMS provider strictly
         // required in this project) shouldn't block account creation —
         // retry once without the phone field so sign-up still succeeds;
-        // the phone number is still recorded in the MongoDB profile below.
+        // the phone number is still recorded in the Postgres profile below.
         if (!duplicate && /phone/i.test(msg)) {
           let retryRes: Response;
           try {
@@ -797,7 +1420,7 @@ Deno.serve(async (req: Request) => {
         const images = Array.isArray(b.images) ? b.images.slice(0, 10) : [];
         if (!productId || !images.length) throw new HttpErr(400, 'Product and image required');
         // Images alone live in Supabase Storage. Product and transaction data
-        // remain in MongoDB. Ensure the dedicated public bucket exists.
+        // remain in the database. Ensure the dedicated public bucket exists.
         await fetch(`${SUPABASE_URL}/storage/v1/bucket`, {
           method: 'POST', headers: { apikey: SERVICE_ROLE, Authorization: `Bearer ${SERVICE_ROLE}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ id: 'stock-images', name: 'stock-images', public: true, file_size_limit: 5242880, allowed_mime_types: ['image/jpeg','image/png','image/webp'] }),
@@ -952,6 +1575,20 @@ Deno.serve(async (req: Request) => {
 
       case 'POST /api/invoices/pay': {
         const b = await req.json();
+        // Idempotency: ApiClient replays a POST once after a 401/token
+        // refresh. Without a key that charged the invoice twice. The key is
+        // deterministic on the client (invoice + balance + amount) so a
+        // retried payment returns the SAME receipt instead of a second one.
+        const issueKey = String(b.issue_key ?? '').slice(0, 180);
+        if (issueKey) {
+          const prior = await (await coll.payments()).findOne({
+            issue_key: issueKey, invoice_no: String(b.no ?? ''),
+          });
+          if (prior) {
+            return json({ ok: true, receipt_no: prior.receipt_no,
+              status: prior.status ?? 'partial', duplicate: true });
+          }
+        }
         const invoices = await coll.invoices();
         const inv = await invoices.findOne({ no: String(b.no ?? '') }) as Record<string, unknown> | null;
         if (!inv) throw new HttpErr(404, 'Invoice not found');
@@ -968,7 +1605,10 @@ Deno.serve(async (req: Request) => {
         const txnOut = await ins(coll.txns(), { txn_type: 'invoicePayment', method, amount: pay, reference: String(inv.no), txn_date: t, created_by: user.uid });
         const recNo = 'MTK-REC-' + pad9(await nextSerial('receiptIssue'));
         await (await coll.receipts()).insertOne({ no: recNo, amount: pay, method, source: 'invoice', invoice_no: inv.no, customer_id: inv.customer_id ?? null, customer_name: inv.customer_name ?? '—', customer_contact: String(b.customer_contact ?? ''), issued_by: user.uid, issued_name: user.name, txn_id: String(txnOut.insertedId), created_at: t });
-        await (await coll.payments()).insertOne({ invoice_no: inv.no, amount: pay, method, receipt_no: recNo, created_by: user.uid, created_at: t });
+        await (await coll.payments()).insertOne({ invoice_no: inv.no, amount: pay, method,
+          receipt_no: recNo, issue_key: issueKey || null,
+          status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial',
+          created_by: user.uid, created_at: t });
         await audit('billing', 'invoice-payment', `${inv.no} ${pay}`, user);
         await notify('transaction', 'Invoice payment received', `${user.name} recorded a ${fmtN(pay)} payment against ${inv.no}`, String(inv.no), user);
         return json({ ok: true, receipt_no: recNo, status: Number(inv.amount_paid ?? 0) + pay >= Number(inv.total) ? 'paid' : 'partial' });
@@ -1467,12 +2107,13 @@ Deno.serve(async (req: Request) => {
             filename: `mtek_${r.doc_type}_${r.serial}_offline.pdf`, issued_at: String(r.issued_at ?? now()),
           });
         }
-        // raise serial counters past anything the device already issued
-        const serials = (b.serials && typeof b.serials === 'object') ? b.serials as Record<string, unknown> : {};
-        for (const t of BOOK_TYPES) {
-          const v = Math.trunc(Number(serials[t]) || 0);
-          if (v > 0) await (await coll.serials()).updateOne({ _id: t } as Record<string, unknown>, { $max: { last_used: v } }, { upsert: true });
-        }
+        // Serials are SERVER-OWNED (owner directive: no offline/local issued
+        // document numbers). The legacy `serials` map that old clients still
+        // send is deliberately IGNORED: accepting it let any device raise the
+        // authoritative counter with $max, which could re-issue a number and
+        // produce duplicate receipts/invoices. Only nextSerial() (and the
+        // CEO-only reseed in /api/settings) may ever change a counter. The
+        // response below returns the real server counters via peekSerials().
         if (accepted.length) await audit('core', 'offline-sync', `${device}: ${accepted.length} records`, user);
         return json({ ok: true, accepted, skipped, remapped, serials: await peekSerials() });
       }

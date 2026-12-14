@@ -183,8 +183,14 @@ class _SalesScreenState extends State<SalesScreen> {
       id: 'C${DateTime.now().millisecondsSinceEpoch.toRadixString(36)}',
       name: name.text.trim(), isCorporate: false,
       phone: normalizeInternationalPhone(phone.text), email: '', address: '');
-    store.addCustomer(customer);
-    update(() => _customer = customer);
+    try {
+      // Server-first: only select the customer once the cloud accepted it.
+      final added = await store.addCustomer(customer);
+      update(() => _customer = added);
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text('$e')));
+    }
   }
 
   Widget _cartPanel(AppStore store, int subtotal, {StateSetter? routeSetState}) {

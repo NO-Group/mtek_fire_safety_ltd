@@ -66,7 +66,7 @@ class AppStore extends ChangeNotifier {
   /// The live Supabase auth client (null until configured).
   RestClient? get remote => _remote;
 
-  /// The M-TEK data API client (MongoDB sections) — null until configured.
+  /// The M-TEK data API client (Supabase Postgres sections) — null until configured.
   ApiClient? get api => _api;
 
   // ---------------------------------------------------------------- init
@@ -90,8 +90,16 @@ class AppStore extends ChangeNotifier {
       // records silently lost.
       final clean = await _uploadOfflineData();
       if (clean) {
+        final localHasData = await _localFilesHaveData();
         loadedAny = await _loadRemote();
-        if (loadedAny) {
+        if (loadedAny && localHasData && !_hasAnyData) {
+          // A brand-new / empty Supabase store must NEVER discard records
+          // this device still holds locally. Fall through to _loadLocal()
+          // instead, and leave the cache files untouched.
+          _clearAll();
+          loadedAny = false;
+          lastSyncError = _emptyCloudMessage;
+        } else if (loadedAny) {
           await _markAllKnown();
         } else {
           _clearAll(); // partial server data must not mix with the local files
@@ -105,6 +113,37 @@ class AppStore extends ChangeNotifier {
     pushHomeWidgetStats();
   }
 
+  /// Resolves the boot gate even when the local load hit an unexpected error.
+  /// An empty workspace is always preferable to a splash screen that never
+  /// finishes (and looks exactly like a broken sign-in).
+  void markLoaded() {
+    if (_loaded) return;
+    _loaded = true;
+    notifyListeners();
+  }
+
+  Future<void>? _bootstrapFuture;
+
+  /// One-time boot pipeline, safe to call from a rebuilt splash screen.
+  /// Theme/preference changes rebuild the widget tree, but the boot work
+  /// (local load, then session restore) must run EXACTLY ONCE: a second
+  /// restore would exchange the same rotating refresh token twice.
+  Future<void> bootstrap() => _bootstrapFuture ??= _doBootstrap();
+
+  Future<void> _doBootstrap() async {
+    try {
+      await init();
+      await AuthStore.instance.restoreSession();
+    } catch (error) {
+      debugPrint('boot pipeline (non-fatal): $error');
+    } finally {
+      // Even an unexpected failure must resolve the splash screen; a stuck
+      // boot is just as disruptive as a surprise login screen.
+      markLoaded();
+      AuthStore.instance.markBootReady();
+    }
+  }
+
   Future<List<dynamic>> _readList(String key) async {
     final raw = await localRead(key);
     if (raw == null || raw.isEmpty) return const [];
@@ -116,7 +155,7 @@ class AppStore extends ChangeNotifier {
     }
   }
 
-  /// LIVE load — one bootstrap call to the data API (MongoDB sections).
+  /// LIVE load — one bootstrap call to the data API (Supabase Postgres sections).
   /// Returns true when real data arrived; otherwise offline fallbacks kick in.
   Future<bool> _loadRemote() async {
     final api = _api;
@@ -377,8 +416,11 @@ class AppStore extends ChangeNotifier {
         // HTTP 520 can be produced before the function executes when an old
         // session JWT still contains legacy oversized Auth metadata. Refresh
         // through the public body-based endpoint, adopt its repaired token,
-        // then retry the authoritative read once.
-        await AuthStore.instance.restoreSession();
+        // then retry the authoritative read once. Use the refresh path (NOT
+        // restoreSession): a full boot restore here would re-read storage,
+        // re-run the identity bootstrap and rotate the token a second time
+        // while the 8s poll is active.
+        await AuthStore.instance.forceRefreshSession();
         ok = await refreshRemote(manual: true);
       }
       return ok;
@@ -398,17 +440,23 @@ class AppStore extends ChangeNotifier {
       await _uploadOfflineData();
       exhaustedHistory.clear();
       // load into the live lists but keep a snapshot to roll back on failure
+      final hadLocalData = _hasAnyData;
       final snap = (
         List.of(products), List.of(customers), List.of(sales), List.of(transactions),
         List.of(receipts), List.of(invoices), List.of(milsLogs), List.of(adjustments), List.of(docHistory),
       );
       _clearAll();
       final ok = await _loadRemote();
-      if (!ok) {
+      // An EMPTY successful snapshot is just as dangerous as a failed one:
+      // persisting it would overwrite this device's cached business records.
+      // Roll back and skip _persistAll() so the local cache files survive.
+      if (!ok || (hadLocalData && !_hasAnyData)) {
         _clearAll();
         products.addAll(snap.$1); customers.addAll(snap.$2); sales.addAll(snap.$3);
         transactions.addAll(snap.$4); receipts.addAll(snap.$5); invoices.addAll(snap.$6);
         milsLogs.addAll(snap.$7); adjustments.addAll(snap.$8); docHistory.addAll(snap.$9);
+        if (ok) lastSyncError = _emptyCloudMessage;
+        notifyListeners();
         return false;
       }
       lastServerSync = DateTime.now();
@@ -434,6 +482,34 @@ class AppStore extends ChangeNotifier {
     milsLogs.clear();
     adjustments.clear();
     docHistory.clear();
+  }
+
+  // ---- empty-cloud safety net ---------------------------------------------
+  // Owner directive 2026-11-04: Supabase alone is the backend. The new
+  // Postgres store starts EMPTY (MongoDB was cut off, nothing was imported).
+  // refreshRemote() replaces the live lists with the server snapshot and then
+  // writes them to disk, so without this guard the first successful sync after
+  // the migration could wipe records still cached on a device.
+  static const _emptyCloudMessage =
+      'Cloud store is empty — local records kept. Enter or import data in the app first.';
+
+  bool get _hasAnyData => products.isNotEmpty ||
+      customers.isNotEmpty || sales.isNotEmpty || transactions.isNotEmpty ||
+      receipts.isNotEmpty || invoices.isNotEmpty || milsLogs.isNotEmpty ||
+      adjustments.isNotEmpty || docHistory.isNotEmpty;
+
+  static const _localDataFiles = [
+    'products', 'customers', 'sales', 'transactions', 'receipts',
+    'invoices', 'mils_logs', 'adjustments', 'doc_history',
+  ];
+
+  /// At boot the live lists are still empty, so check the cache files
+  /// directly before deciding whether an empty cloud snapshot is acceptable.
+  Future<bool> _localFilesHaveData() async {
+    for (final f in _localDataFiles) {
+      if ((await _readList(f)).isNotEmpty) return true;
+    }
+    return false;
   }
 
   /// Pushes the three headline figures onto the Android home-screen widget.
@@ -1009,7 +1085,7 @@ class AppStore extends ChangeNotifier {
       writeStore('sync_state', {'device': _deviceId, 'known': _known.toList()});
 
   static final _objectId = RegExp(r'^[0-9a-f]{24}$');
-  // Mongo ObjectIds, or customers already uploaded under their offline key
+  // 24-hex server ids, or customers already uploaded under their offline key
   // (their server _id IS the key, so they come back as '<device>:c:<id>').
   static bool _isServerId(String id) => _objectId.hasMatch(id) || id.contains(':c:');
 
@@ -1315,7 +1391,18 @@ class AppStore extends ChangeNotifier {
             email: customer.email.trim(),
             address: customer.address.trim(),
           );
-    if (matches.isEmpty) addCustomer(receiptCustomer);
+    if (matches.isEmpty) {
+      try {
+        await addCustomer(receiptCustomer);
+      } catch (_) {
+        // An ad-hoc receipt customer may lack an international phone; the
+        // cloud rejection must NOT abort the receipt. Keep it locally so the
+        // normal offline sync can retry it later.
+        customers.add(receiptCustomer);
+        await writeStore('customers', customers.map(customerToJson).toList());
+        notifyListeners();
+      }
+    }
 
     transactions.add(Transaction(
       id: 'TXN-REC-${serial.toString().padLeft(9, '0')}',
@@ -1665,16 +1752,36 @@ class AppStore extends ChangeNotifier {
 
   Future<void> payInvoice(Invoice invoice, int amount, {required String signedBy}) async {
     final idx = invoices.indexOf(invoice);
-    final now = DateTime.now();
-    String? serverReceiptNo;
-    if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
-      final res = await _api!.post('/api/invoices/pay', {
-        'no': invoice.number, 'amount': amount, 'method': 'transfer',
-      });
-      if (res != null && res.ok && res.json is Map) {
-        serverReceiptNo = '${(res.json as Map)['receipt_no'] ?? ''}';
-      }
+    if (idx < 0) throw Exception('Invoice no longer exists — payment was not recorded.');
+    if (!Env.apiConfigured || _api == null || AuthStore.instance.accessToken == null) {
+      throw Exception('Cloud connection and sign-in are required. Payment was not recorded.');
     }
+    // SERVER-AUTHORITATIVE, exactly like recordSale(). Previously a failed or
+    // unreachable /api/invoices/pay still marked the invoice paid locally,
+    // issued a locally numbered receipt and persisted both — so the device
+    // said "paid" while Supabase said "unpaid". Never mutate local state
+    // unless the server confirms it applied the payment.
+    // A deterministic issue_key makes a retry (e.g. the 401/refresh replay in
+    // ApiClient) idempotent instead of charging the invoice twice.
+    final issueKey = 'PAY-${invoice.number}-${invoice.amountPaid}-$amount';
+    final res = await _api!.post('/api/invoices/pay', {
+      'no': invoice.number, 'amount': amount, 'method': 'transfer',
+      'issue_key': issueKey,
+    });
+    if (res == null) {
+      throw Exception('Cloud server is unreachable. Payment was not recorded; please retry.');
+    }
+    if (!res.ok || res.json is! Map) {
+      throw Exception((res.json is Map ? (res.json as Map)['error'] : null)
+          ?? 'Payment rejected by server — nothing was changed.');
+    }
+    final body = res.json as Map;
+    final rawReceipt = body['receipt_no'];
+    final serverReceiptNo = rawReceipt == null ? '' : '$rawReceipt';
+    if (serverReceiptNo.isEmpty) {
+      throw Exception('Server did not return a receipt number — refresh before retrying.');
+    }
+    final now = DateTime.now();
     invoices[idx] = Invoice(
       number: invoice.number,
       issued: invoice.issued,
@@ -1685,20 +1792,11 @@ class AppStore extends ChangeNotifier {
     );
     _postPayment(date: now, amount: amount, method: PaymentMethod.transfer, forDoc: invoice.number,
         customer: invoice.customer, signedBy: signedBy, receiptNo: serverReceiptNo);
-    final serverApplied = serverReceiptNo != null && serverReceiptNo.isNotEmpty;
     await writeStore('invoices', invoices.map(invoiceToJson).toList());
     await writeStore('transactions', transactions.map(txnToJson).toList());
     await writeStore('receipts', receipts.map(receiptToJson).toList());
-    if (serverApplied) {
-      if (transactions.isNotEmpty) await _markKnown('transactions', [txnToJson(transactions.last)]);
-      if (receipts.isNotEmpty) await _markKnown('receipts', [receiptToJson(receipts.last)]);
-    } else {
-      // re-send the invoice so the server picks up the new amount_paid
-      await _loadSyncState();
-      final k = _keyFor('invoices', invoiceToJson(invoices[idx]));
-      if (k != null) _known.remove(k);
-      unawaited(flushSyncQueue());
-    }
+    if (transactions.isNotEmpty) await _markKnown('transactions', [txnToJson(transactions.last)]);
+    if (receipts.isNotEmpty) await _markKnown('receipts', [receiptToJson(receipts.last)]);
     notifyListeners();
     pushHomeWidgetStats();
   }
@@ -1811,32 +1909,36 @@ class AppStore extends ChangeNotifier {
     return true;
   }
 
-  void addCustomer(Customer c) {
-    customers.add(c);
-    notifyListeners();
-    unawaited(() async {
-      // server-first: create it online so every other device sees it on
-      // its next refresh; otherwise it stays local and uploads later
-      if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
-        _api!.accessToken = AuthStore.instance.accessToken;
-        final res = await _api!.post('/api/customers', {
-          'name': c.name, 'kind': c.isCorporate ? 'corporate' : 'individual',
-          'phone': c.phone, 'email': c.email, 'address': c.address,
-        });
-        if (res != null && res.ok && res.json is Map) {
-          final srv = ((res.json as Map)['customer'] as Map?) ?? const {};
-          final sid = '${srv['_id'] ?? ''}';
-          final idx = customers.indexOf(c);
-          if (sid.isNotEmpty && idx != -1) {
-            customers[idx] = Customer(id: sid, name: c.name, isCorporate: c.isCorporate,
-                phone: c.phone, email: c.email, address: c.address, creditBalance: c.creditBalance);
-            notifyListeners();
-          }
-        }
+  /// SERVER-FIRST, exactly like addProduct()/payInvoice(): the cloud record
+  /// must be created (or the API must be genuinely unreachable) before the
+  /// customer appears in the local list. A server refusal throws WITHOUT
+  /// mutating local state, so the caller can show the real error. Returns the
+  /// customer actually stored (its id is the server _id when available).
+  Future<Customer> addCustomer(Customer c) async {
+    var saved = c;
+    if (Env.apiConfigured && _api != null && AuthStore.instance.accessToken != null) {
+      _api!.accessToken = AuthStore.instance.accessToken;
+      final res = await _api!.post('/api/customers', {
+        'name': c.name, 'kind': c.isCorporate ? 'corporate' : 'individual',
+        'phone': c.phone, 'email': c.email, 'address': c.address,
+      });
+      if (res != null && !res.ok) {
+        throw Exception((res.json is Map ? (res.json as Map)['error'] : null)
+            ?? 'Customer was not saved. Check the name and phone number.');
       }
-      await writeStore('customers', customers.map(customerToJson).toList());
-      unawaited(flushSyncQueue());
-    }());
+      final srv = res != null && res.json is Map ? (res.json as Map)['customer'] : null;
+      final sid = srv is Map ? '${srv['_id'] ?? ''}' : '';
+      if (sid.isNotEmpty) {
+        saved = Customer(id: sid, name: c.name, isCorporate: c.isCorporate,
+            phone: c.phone, email: c.email, address: c.address,
+            creditBalance: c.creditBalance);
+      }
+    }
+    customers.add(saved);
+    await writeStore('customers', customers.map(customerToJson).toList());
+    unawaited(flushSyncQueue());
+    notifyListeners();
+    return saved;
   }
 
   void _postPayment({
@@ -2212,7 +2314,7 @@ class IssuedDocument {
         'verify_hash': verifyHash, 'issued_at': issuedAt.toIso8601String(),
       };
   /// Accepts BOTH shapes: local JSON (type/signed_by/…) and the real
-  /// MongoDB archive rows served by /api/bootstrap (doc_type/signed_name/…).
+  /// Archive rows served by /api/bootstrap (doc_type/signed_name/…).
   static IssuedDocument fromJson(Map<String, dynamic> j) => IssuedDocument(
         type: '${j['type'] ?? j['doc_type'] ?? 'doc'}',
         serial: _asInt(j['serial']),

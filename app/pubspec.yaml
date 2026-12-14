@@ -1,7 +1,7 @@
 name: mtek_inventory
 description: "MFSL Office for M-Tek Fire & Safety Ltd, designed by N.O Group."
 publish_to: "none"
-version: 0.3.0+6
+version: 0.4.0+7
 
 environment:
   sdk: ">=3.5.0 <4.0.0"
@@ -47,7 +47,7 @@ msix_config:
   publisher_display_name: N.O Group
   publisher: CN=N.O Group
   identity_name: com.n-o-group.mfsl
-  msix_version: 1.0.0.0
+  msix_version: 1.0.7.0
   logo_path: assets/branding/app_icon.png
   capabilities: internetClient
   output_path: build\windows\x64\runner\Release

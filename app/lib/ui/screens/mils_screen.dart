@@ -10,7 +10,7 @@ import 'generator_screen.dart';
 
 /// MILS — Maintenance Information Log Sheet.
 /// Per-equipment service records with next-due tracking & overdue alerts.
-/// M3: stored as flexible documents in MongoDB Atlas (photos, checklists).
+/// M3: stored as flexible JSONB documents in Supabase Postgres (photos, checklists).
 class MilsScreen extends StatefulWidget {
   const MilsScreen({super.key});
 

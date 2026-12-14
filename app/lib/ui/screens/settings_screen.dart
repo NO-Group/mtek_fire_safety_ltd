@@ -1,8 +1,10 @@
+import 'package:flutter/foundation.dart' show defaultTargetPlatform, TargetPlatform;
 import 'package:flutter/material.dart';
 import 'package:permission_handler/permission_handler.dart';
 import 'package:url_launcher/url_launcher.dart';
 
 import '../../core/app_info.dart';
+import '../../core/update_service.dart';
 import '../../core/biometric_service.dart';
 import '../../core/notification_service.dart';
 import '../../core/preferences_controller.dart';
@@ -288,6 +290,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
             ),
             const Divider(height: 1),
             ListTile(
+              leading: const Icon(Icons.system_update_alt),
+              title: const Text('Check for updates'),
+              subtitle: const Text('See if a newer MFSL Office build is available'),
+              trailing: const Icon(Icons.open_in_new),
+              onTap: _checkForUpdates,
+            ),
+            const Divider(height: 1),
+            ListTile(
               leading: const Icon(Icons.email_outlined),
               title: const Text('Contact M-TEK support'),
               subtitle: const Text('mtekfiresafetyltd@gmail.com'),
@@ -408,6 +418,45 @@ class _SettingsScreenState extends State<SettingsScreen> {
         : PreferencesController.instance.nativeNotifications
             ? 'The operating system did not accept the notification. Check this app\'s notification permission.'
             : 'Native notifications are disabled. Enable them above first.');
+  }
+
+  Future<void> _checkForUpdates() async {
+    _snack('Checking for updates…');
+    final info = await AppUpdateService().checkLatest();
+    if (!mounted) return;
+    if (info == null) {
+      _snack('Could not reach the update server. Please try again later.');
+      return;
+    }
+    if (!info.isNewerThan(AppInfo.buildNumber)) {
+      _snack('You are up to date — v${AppInfo.version}.');
+      return;
+    }
+    final url = info.urlFor(windows: defaultTargetPlatform == TargetPlatform.windows);
+    if (url.isEmpty) {
+      _snack('Update ${info.version} is available, but no download link was published.');
+      return;
+    }
+    final download = await showDialog<bool>(
+      context: context,
+      builder: (ctx) => AlertDialog(
+        title: const Text('Update available'),
+        content: Text('MFSL Office ${info.version} is available. You are on '
+            'v${AppInfo.version}.\n\nDownload the new installer from the '
+            'company release page and install it over this version.'),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.of(ctx).pop(false),
+            child: const Text('Later'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.of(ctx).pop(true),
+            child: const Text('Download'),
+          ),
+        ],
+      ),
+    );
+    if (download == true && mounted) await _openUri(url);
   }
 
   Future<void> _openUri(String value) async {

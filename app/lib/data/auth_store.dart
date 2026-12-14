@@ -8,6 +8,7 @@ import 'api_client.dart';
 import 'env.dart';
 import 'local_store.dart';
 import 'rest_client.dart';
+import 'session_blob.dart';
 import 'store.dart';
 
 /// M1 demo hashing (fnv1a) — replaced in M3 by Supabase Auth + salted
@@ -79,6 +80,42 @@ class AuthStore extends ChangeNotifier {
   /// Management-level authority (CEO or Admin): settings, seeds, approvals.
   bool get isManagement => isAdmin || isCeo;
 
+  // ---- boot / session state ------------------------------------------------
+  /// True once boot-time session restore has decided who is signed in. The
+  /// splash screen stays up until then, so the login screen can neither flash
+  /// nor become permanent while storage/network work is still in flight.
+  bool bootReady = false;
+
+  /// Non-blocking hint for the shell: cloud auth has not been re-established
+  /// yet. NEVER used to force a sign-out — the workspace stays fully usable
+  /// (owner directive 2026-11-04: no user may ever be signed out automatically).
+  bool sessionNeedsReconnect = false;
+
+  /// Incremented on explicit sign-out so a refresh already in flight cannot
+  /// adopt a new session and resurrect the signed-in identity.
+  int _sessionGeneration = 0;
+
+  /// Serial of the last durable session write. Guards sign-out's asynchronous
+  /// storage clears against wiping a session created immediately afterwards.
+  int _sessionWriteSerial = 0;
+
+  Future<void>? _restoreInFlight;
+  DateTime? _lastFailedRefresh;
+  static const Duration _refreshCooldown = Duration(seconds: 45);
+
+  /// Resolves the boot gate. Safe to call repeatedly.
+  void markBootReady() {
+    if (bootReady) return;
+    bootReady = true;
+    notifyListeners();
+  }
+
+  void _setNeedsReconnect(bool value) {
+    if (sessionNeedsReconnect == value) return;
+    sessionNeedsReconnect = value;
+    notifyListeners();
+  }
+
   // ---- device-local account directory (offline-first) --------------------
   // Every account that has ever signed in / signed up on this device is kept
   // here (password hash only), so sign-in keeps working with no server.
@@ -112,7 +149,13 @@ class AuthStore extends ChangeNotifier {
     users
       ..clear()
       ..addAll(byEmail.values);
-    if (current != null) current = byEmail[_emailKey(current!.email)];
+    // A cache rebuild must NEVER clear the signed-in identity. Rebuilding the
+    // directory from a partially corrupt file used to null `current` here and
+    // silently dump the user on the login screen with no sign-out requested.
+    final signedIn = current;
+    if (signedIn != null) {
+      current = byEmail[_emailKey(signedIn.email)] ?? signedIn;
+    }
   }
 
   StaffUser _upsertUser(StaffUser user) {
@@ -351,65 +394,98 @@ class AuthStore extends ChangeNotifier {
         'role': j['user']['role'],
       },
     }, passwordHash: demoHash(password));
-    // pull the live dataset from MongoDB for this account
+    // pull the live dataset from Supabase Postgres for this account
     await AppStore.instance.reloadRemote();
     return null;
   }
 
-  /// Common session bootstrap: stash the token(s), warm the role/name from
-  /// /api/me, reconcile into the local directory, and PERSIST the session
-  /// (access + refresh token) to disk so exiting the app never signs the
-  /// user out (owner directive 2026-09-01). Used by sign-in, sign-up and
-  /// the silent boot-time [restoreSession].
-  Future<void> _adoptSession(Map j, {String? passwordHash}) async {
+  /// Common session bootstrap: stash the token(s), reconcile the authoritative
+  /// role/name into the local directory, and PERSIST the session to BOTH the
+  /// OS credential vault and the app-private JSON recovery copy, so a vault
+  /// wipe can never strand a signed-in user on the login screen.
+  ///
+  /// Every storage failure is swallowed: losing a write must never abort a
+  /// sign-in or a token refresh. Returns false when an explicit sign-out
+  /// started while this call was in flight (so a late refresh cannot bring
+  /// the user back after they chose to sign out).
+  Future<bool> _adoptSession(
+    Map j, {
+    String? passwordHash,
+    int? generation,
+  }) async {
+    final activeGeneration = generation ?? _sessionGeneration;
     final remote = AppStore.instance.remote;
     final api = AppStore.instance.api;
     final accessTok = '${j['access_token'] ?? ''}'.trim();
     final refreshTok = '${j['refresh_token'] ?? ''}'.trim();
     final u = (j['user'] as Map?) ?? const {};
     final uid = '${u['uid'] ?? u['id'] ?? ''}';
-    final mail = '${u['email'] ?? ''}'.toLowerCase();
+    final mail = '${u['email'] ?? ''}'.trim().toLowerCase();
+
+    // A refresh response from an older/degraded deploy may omit identity
+    // fields. Fall back to the persisted identity rather than replacing it
+    // with an empty email (which would make the next boot unrecoverable).
+    final stored = await _readSessionBlobs();
+    if (activeGeneration != _sessionGeneration) return false;
+    final savedIdentity = SessionBlob.identity(stored);
+    final identityMail = mail.contains('@')
+        ? mail
+        : (SessionBlob.email(savedIdentity) ?? '');
     String role = '${u['role'] ?? 'sales'}';
-    String name = '${u['name'] ?? mail.split('@').first}';
+    if (u['role'] == null && savedIdentity != null) {
+      role = '${savedIdentity['role'] ?? role}';
+    }
+    var name = '${u['name'] ?? ''}'.trim();
+    if (name.isEmpty) name = '${savedIdentity?['name'] ?? ''}'.trim();
+    if (name.isEmpty) {
+      name = identityMail.isEmpty ? 'Staff' : identityMail.split('@').first;
+    }
     // The CEO identity is LOCKED to this email across the whole system
     // (mirrors the offline signIn() lock). Without this, any 'sales' role
     // coming from the server — an old/stale deployed edge function, a
     // failed profile warm-up, a cached refresh session — would pin the boss
     // to the Sales UI for good. Owner directive 2026-09-02.
-    if (mail == ceoEmail && role != 'ceo') role = 'ceo';
-    // A refresh token is single-use/rotating. Make the replacement durable
-    // before any request can observe and use its paired access token. If the
-    // process is interrupted, secure storage therefore never points at the
-    // already-consumed predecessor.
-    if (refreshTok.isNotEmpty) {
-      await BiometricService.instance.saveSession(jsonEncode({
-        'refresh_token': refreshTok,
-        'email': mail,
+    if (identityMail == ceoEmail && role != 'ceo') role = 'ceo';
+
+    // Refresh tokens are single-use/rotating. Make the replacement durable
+    // before any request can observe its paired access token. If a response
+    // carries no new refresh token, keep the currently stored one.
+    final storedTokens = SessionBlob.refreshTokens(stored);
+    final effectiveRefresh = refreshTok.isNotEmpty
+        ? refreshTok
+        : (storedTokens.isEmpty ? '' : storedTokens.first);
+    if (effectiveRefresh.isNotEmpty && identityMail.isNotEmpty) {
+      await _persistSession({
+        'refresh_token': effectiveRefresh,
+        'email': identityMail,
         'name': name,
         'role': role,
-      }));
-      await localWrite('session', jsonEncode({
-        'email': mail, 'name': name, 'role': role,
-      }));
+        'saved_at': DateTime.now().toIso8601String(),
+      });
     }
+    if (activeGeneration != _sessionGeneration) return false;
     if (remote != null) remote.accessToken = accessTok;
     if (api != null) {
       api.accessToken = accessTok;
       api.refreshAccessToken = refreshSession;
     }
     remoteSignInUid = uid;
-    final prev = users.where((x) => _emailKey(x.email) == mail).firstOrNull;
+    final prev = users
+        .where((x) => _emailKey(x.email) == identityMail)
+        .firstOrNull;
     current = _upsertUser(StaffUser(
       name: name,
-      email: mail,
+      email: identityMail,
       role: role,
       // keep the device copy of the password hash so this account can sign
       // in again with the server unreachable (offline-first)
       passwordHash: passwordHash ?? prev?.passwordHash ?? '',
       signaturePng: prev?.signaturePng,
     ));
+    _setNeedsReconnect(false);
     notifyListeners();
     unawaited(_persistUsers());
+    return true;
   }
 
   /// Supabase auth.users id of the signed-in account. Offline-first: falls
@@ -441,11 +517,26 @@ class AuthStore extends ChangeNotifier {
 
   Future<bool>? _refreshInFlight;
 
-  /// Exchanges the securely stored refresh token and atomically installs the
-  /// rotated access/refresh pair. All callers—including resume, timer and HTTP
-  /// 401 recovery—share this lock. Without it, two rotating-token exchanges
-  /// could use the same refresh token and invalidate the boss's session.
-  Future<bool> refreshSession() {
+  /// Exchanges the persisted refresh token and atomically installs the
+  /// rotated access/refresh pair. All callers — resume, timer, HTTP 401
+  /// recovery and boot restore — share this lock. Without it, two rotating
+  /// token exchanges could use the same token and invalidate the session.
+  ///
+  /// A short cooldown after a failed attempt stops the 8-second data poll
+  /// from turning an offline device into a refresh storm. A failure NEVER
+  /// signs the user out; it only flips the non-blocking "reconnect" hint.
+  Future<bool> refreshSession() => _refreshSession(force: false);
+
+  /// Boot-time / user-requested refresh that ignores the retry cooldown.
+  Future<bool> forceRefreshSession() => _refreshSession(force: true);
+
+  Future<bool> _refreshSession({required bool force}) {
+    if (!force) {
+      final last = _lastFailedRefresh;
+      if (last != null && DateTime.now().difference(last) < _refreshCooldown) {
+        return Future<bool>.value(false);
+      }
+    }
     final running = _refreshInFlight;
     if (running != null) return running;
     final future = _performSessionRefresh();
@@ -453,103 +544,204 @@ class AuthStore extends ChangeNotifier {
     return future.whenComplete(() => _refreshInFlight = null);
   }
 
+  /// Reads BOTH persisted copies independently. A corrupt or unavailable
+  /// vault must never hide the app-private recovery copy (and vice versa).
+  /// The vault copy is always first, so it wins when both are healthy.
+  Future<List<String?>> _rawSessionBlobs() async {
+    String? vault;
+    String? local;
+    try {
+      vault = await BiometricService.instance.session();
+    } catch (error) {
+      debugPrint('secure session read failed: $error');
+    }
+    try {
+      local = await localRead(SessionBlob.localKey);
+    } catch (error) {
+      debugPrint('local session read failed: $error');
+    }
+    return <String?>[vault, local];
+  }
+
+  Future<List<Map<String, dynamic>>> _readSessionBlobs() async {
+    final blobs = <Map<String, dynamic>>[];
+    for (final raw in await _rawSessionBlobs()) {
+      final blob = SessionBlob.decode(raw);
+      if (blob != null) blobs.add(blob);
+    }
+    return blobs;
+  }
+
+  /// Durable write to BOTH stores. Each write is independent: a Keystore or
+  /// DPAPI failure must never abort sign-in or leave the device with no
+  /// session at all. This dual copy is what makes a wiped Android Keystore
+  /// recoverable on the next launch.
+  Future<void> _persistSession(Map<String, dynamic> blob) async {
+    final generation = _sessionGeneration;
+    final serial = ++_sessionWriteSerial;
+    final encoded = jsonEncode(blob);
+    await _writeVaultSession(encoded);
+    await _writeLocalSession(encoded);
+    // A sign-out that began while these writes were in flight wins.
+    if (generation != _sessionGeneration) {
+      unawaited(_clearPersistedSession(serial));
+    }
+  }
+
+  Future<void> _writeVaultSession(String encoded) async {
+    try {
+      await BiometricService.instance.saveSession(encoded);
+    } catch (error) {
+      debugPrint('secure session write failed: $error');
+    }
+  }
+
+  Future<void> _writeLocalSession(String encoded) async {
+    try {
+      await localWrite(SessionBlob.localKey, encoded);
+    } catch (error) {
+      debugPrint('local session write failed: $error');
+    }
+  }
+
+  /// Older builds kept the refresh token ONLY in the vault and identity ONLY
+  /// in the local file. Migrate to the dual-write format in both directions:
+  /// whichever copy has a usable token is copied into the other one.
+  Future<void> _repairSessionCopies(List<String?> raw) async {
+    final vault = SessionBlob.decode(raw[0]);
+    final local = SessionBlob.decode(raw[1]);
+    final vaultToken = SessionBlob.refreshToken(vault);
+    final localToken = SessionBlob.refreshToken(local);
+    if (vault != null && vaultToken != null &&
+        SessionBlob.email(vault) != null && localToken != vaultToken) {
+      await _writeLocalSession(jsonEncode(vault));
+    }
+    if (local != null && localToken != null &&
+        SessionBlob.email(local) != null && vaultToken == null) {
+      await _writeVaultSession(jsonEncode(local));
+    }
+  }
+
   Future<bool> _performSessionRefresh() async {
     final api = AppStore.instance.api;
     if (!Env.authApiConfigured || api == null) return false;
-    final raw = await BiometricService.instance.session();
-    if (raw == null || raw.isEmpty) return false;
-    Map<String, dynamic> saved;
-    try {
-      saved = (jsonDecode(raw) as Map).cast<String, dynamic>();
-    } catch (_) {
+    final generation = _sessionGeneration;
+    final tokens = SessionBlob.refreshTokens(await _readSessionBlobs());
+    if (tokens.isEmpty) {
+      _lastFailedRefresh = DateTime.now();
+      _setNeedsReconnect(true);
       return false;
     }
-    final refreshToken = '${saved['refresh_token'] ?? ''}'.trim();
-    if (refreshToken.isEmpty || refreshToken.contains(RegExp(r'[\x00-\x20\x7f]'))) {
-      return false;
+    for (final refreshToken in tokens) {
+      if (generation != _sessionGeneration) return false;
+      RestJsonResponse? response;
+      // Brief transport/server interruptions must not leak an expired-token
+      // error into the user's action. Retry transient failures inside the one
+      // global refresh operation; never run parallel exchanges.
+      for (var attempt = 0; attempt < 3; attempt++) {
+        response = await api.postPublic(
+            '/api/auth/refresh', {'refresh_token': refreshToken});
+        if (response != null && response.status != 429 && response.status < 500) break;
+        if (attempt < 2) {
+          await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
+        }
+      }
+      if (generation != _sessionGeneration) return false;
+      // A 401 from the refresh endpoint (revoked/rotated token, stale deploy,
+      // proxy) is NEVER a reason to sign out. Try the other persisted copy,
+      // then keep the cached identity and retry later.
+      if (response == null || !response.ok || response.json is! Map) continue;
+      final body = response.json as Map;
+      final access = '${body['access_token'] ?? ''}'.trim();
+      if (access.split('.').length != 3 ||
+          access.contains(RegExp(r'[\x00-\x20\x7f]'))) continue;
+      final adopted = await _adoptSession(body, generation: generation);
+      if (!adopted || generation != _sessionGeneration) return false;
+      _lastFailedRefresh = null;
+      _setNeedsReconnect(false);
+      return true;
     }
-    RestJsonResponse? response;
-    // Brief transport/server interruptions must not leak an expired-token
-    // error into the user's action. Retry transient failures inside the one
-    // global refresh operation; never run parallel exchanges.
-    for (var attempt = 0; attempt < 3; attempt++) {
-      response = await api.postPublic('/api/auth/refresh', {'refresh_token': refreshToken});
-      if (response != null && response.status != 429 && response.status < 500) break;
-      if (attempt < 2) await Future<void>.delayed(Duration(milliseconds: 300 * (attempt + 1)));
-    }
-    if (response?.status == 401) {
-      // Never destroy the local identity from a background refresh response.
-      // A temporary deployment mismatch, proxy response, or token-rotation
-      // race must not throw a signed-in user back to the login screen. Keep
-      // the secure refresh credential and retry on the next request/resume.
-      return false;
-    }
-    if (response == null || !response.ok || response.json is! Map) return false;
-    final body = response.json as Map;
-    final access = '${body['access_token'] ?? ''}'.trim();
-    if (access.split('.').length != 3 || access.contains(RegExp(r'[\x00-\x20\x7f]'))) return false;
-    await _adoptSession(body);
-    return true;
+    _lastFailedRefresh = DateTime.now();
+    _setNeedsReconnect(true);
+    return false;
   }
 
-  /// Called once at boot (before the login screen would otherwise show):
-  /// reads the refresh token saved by [_adoptSession] and silently exchanges
-  /// it for a fresh access token, so closing/reopening the app keeps the
-  /// user signed in (owner directive 2026-09-01 — previously every restart
-  /// forced a fresh sign-in with no session saved anywhere).
-  Future<void> restoreSession() async {
-    await loadUsers();
-    final api = AppStore.instance.api;
-    if (!Env.authApiConfigured || api == null) return;
-    api.refreshAccessToken = refreshSession;
-    // New builds use the Android Keystore / Windows credential vault. Fall
-    // back once to the legacy JSON cache so upgrades preserve the session,
-    // then migrate it into secure storage and scrub its tokens below.
-    var raw = await BiometricService.instance.session();
-    final legacyRaw = await localRead('session');
-    raw ??= legacyRaw;
-    if (raw == null || raw.isEmpty) return;
-    Map<String, dynamic> saved;
+  /// Called once at boot (before the login screen would otherwise show).
+  /// Idempotent + single-flight: a theme rebuild or a manual sync can never
+  /// launch a second restore and consume the rotating refresh token twice.
+  ///
+  /// ORDER IS THE FIX: rehydrate the cached identity FIRST from whichever
+  /// session copy is readable, resolve the boot gate, and only THEN touch the
+  /// network. A slow, offline, corrupt or failing vault/server can no longer
+  /// decide that the login screen is the right destination. No background
+  /// condition is permitted to sign a user out (owner directive 2026-11-04).
+  Future<void> restoreSession() {
+    final running = _restoreInFlight;
+    if (running != null) return running;
+    final future = _performRestoreSession();
+    _restoreInFlight = future;
+    return future.whenComplete(() => _restoreInFlight = null);
+  }
+
+  Future<void> _performRestoreSession() async {
     try {
-      saved = jsonDecode(raw) as Map<String, dynamic>;
-    } catch (_) {
-      return;
+      await loadUsers();
+      final api = AppStore.instance.api;
+      if (Env.authApiConfigured && api != null) {
+        api.refreshAccessToken = refreshSession;
+      }
+      final raw = await _rawSessionBlobs();
+      final blobs = <Map<String, dynamic>>[];
+      for (final value in raw) {
+        final blob = SessionBlob.decode(value);
+        if (blob != null) blobs.add(blob);
+      }
+      final saved = SessionBlob.identity(blobs);
+      if (saved != null) _restoreCachedIdentity(saved);
+      await _repairSessionCopies(raw);
+      // The workspace can be shown now; the network refresh below keeps
+      // running while the user is already inside the app.
+      markBootReady();
+      final tokens = SessionBlob.refreshTokens(blobs);
+      if (tokens.isEmpty || !Env.authApiConfigured || api == null) {
+        _setNeedsReconnect(saved != null);
+        return;
+      }
+      final refreshed = await forceRefreshSession();
+      if (refreshed) {
+        try {
+          await AppStore.instance.reloadRemote();
+        } catch (error) {
+          debugPrint('post-restore data reload failed: $error');
+        }
+      }
+    } catch (error) {
+      // Storage, decode and network failures are ALL non-fatal. The cached
+      // identity is restored above and stays signed in.
+      debugPrint('session restore (non-fatal): $error');
+      _setNeedsReconnect(true);
+    } finally {
+      markBootReady();
     }
-    final refreshTok = '${saved['refresh_token'] ?? ''}';
-    if (refreshTok.isEmpty) return;
-    if (await BiometricService.instance.session() == null) {
-      await BiometricService.instance.saveSession(jsonEncode(saved));
-      await localWrite('session', jsonEncode({
-        'email': saved['email'], 'name': saved['name'], 'role': saved['role'],
-      }));
-    }
-    // Startup must use the exact same single-flight refresh path as resume,
-    // timers and HTTP 401 recovery. A direct exchange here previously left a
-    // rotation race during the first requests after launch.
-    if (await refreshSession()) {
-      await AppStore.instance.reloadRemote();
-      return;
-    }
-    // Offline, rejected, malformed or temporarily unavailable: retain the
-    // cached identity and secure refresh credential. No background condition
-    // is permitted to turn into an automatic logout.
-    _restoreCachedIdentity(saved);
   }
 
   /// Rehydrates the signed-in identity from the persisted session blob so
   /// the user lands in the app (offline-first, working off the local cache)
   /// even when the server can't be reached yet at boot.
   void _restoreCachedIdentity(Map<String, dynamic> saved) {
-    final mail = '${saved['email'] ?? ''}';
-    if (mail.isEmpty) return;
+    final mail = _emailKey('${saved['email'] ?? ''}');
+    if (!mail.contains('@')) return;
+    final signedIn = current;
+    if (signedIn != null && _emailKey(signedIn.email) == mail) return;
     // Offline/transient boot must respect the CEO lock too — a stale
     // 'sales' role saved earlier must never show the boss the Sales UI.
     var cachedRole = '${saved['role'] ?? 'sales'}';
     if (mail == ceoEmail && cachedRole != 'ceo') cachedRole = 'ceo';
-    final previous = users.where((x) => _emailKey(x.email) == _emailKey(mail)).firstOrNull;
+    final previous =
+        users.where((x) => _emailKey(x.email) == mail).firstOrNull;
     current = _upsertUser(StaffUser(
       name: '${saved['name'] ?? mail.split('@').first}',
-      email: _emailKey(mail),
+      email: mail,
       role: cachedRole,
       passwordHash: previous?.passwordHash ?? '',
       signaturePng: previous?.signaturePng,
@@ -558,13 +750,40 @@ class AuthStore extends ChangeNotifier {
   }
 
   void signOut() {
+    // Invalidate any in-flight refresh BEFORE clearing state: a late 401
+    // must never adopt a new session and bring the user back after they
+    // explicitly chose to sign out.
+    ++_sessionGeneration;
     current = null;
     remoteSignInUid = null;
-    AppStore.instance.remote?.accessToken = null;
-    AppStore.instance.api?.accessToken = null;
-    unawaited(localWrite('session', ''));
-    unawaited(BiometricService.instance.clearSession());
+    _lastFailedRefresh = null;
+    sessionNeedsReconnect = false;
+    final remote = AppStore.instance.remote;
+    final api = AppStore.instance.api;
+    if (remote != null) remote.accessToken = null;
+    if (api != null) {
+      api.accessToken = null;
+      api.refreshAccessToken = null;
+    }
+    unawaited(_clearPersistedSession(_sessionWriteSerial));
     notifyListeners();
+  }
+
+  /// Clears BOTH copies, serially guarded so an explicit sign-out that is
+  /// still finishing cannot wipe a session created by a quick re-sign-in.
+  Future<void> _clearPersistedSession(int serialAtSignOut) async {
+    if (serialAtSignOut != _sessionWriteSerial) return;
+    try {
+      await BiometricService.instance.clearSession();
+    } catch (error) {
+      debugPrint('secure session clear failed: $error');
+    }
+    if (serialAtSignOut != _sessionWriteSerial) return;
+    try {
+      await localWrite(SessionBlob.localKey, '');
+    } catch (error) {
+      debugPrint('local session clear failed: $error');
+    }
   }
 
   /// Public notification for external listeners (boot/data-load events).
